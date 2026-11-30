@@ -5,8 +5,10 @@ Voice activation**, grant Speech Recognition access, and select **System default
 for the microphone. Focus a supported text field in another app, say **Hey Free**,
 and wait for the recording capsule to show that capture is ready. Dictate, pause,
 then say **Send it** by itself. It finishes transcription and pastes into the
-original field; it never clicks Send or presses Enter. Escape cancels. Use the
-capsule's finish control if the spoken command is missed.
+original field; it never clicks Send or presses Enter. With Voice activation
+enabled, **Send it** also works after a keyboard or Practice start. Practice
+still only shows text in the private editor. Escape cancels. Use the capsule's
+finish control if the spoken command is missed.
 
 The app requires Apple's on-device English speech recognizer for the wake phrase
 and never falls back to server recognition. Pause shortcuts also pauses the idle

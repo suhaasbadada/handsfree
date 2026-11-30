@@ -33,12 +33,13 @@ unsafe extern "C" {
     ) -> bool;
     pub fn hf_voice_listener(
         enabled: bool,
-        eligible: extern "C" fn() -> bool,
+        eligible: extern "C" fn() -> i32,
         epoch: extern "C" fn() -> u64,
         detected: extern "C" fn(u64, u64),
     ) -> bool;
     pub fn hf_voice_permission(prompt: bool) -> i32;
     pub fn hf_voice_armed() -> bool;
+    pub fn hf_voice_reason() -> i32;
     pub fn hf_voice_retiring() -> bool;
     pub fn hf_voice_suspend() -> bool;
     fn hf_microphones(buffer: *mut u8, capacity: i32) -> i32;

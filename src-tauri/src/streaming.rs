@@ -39,10 +39,16 @@ pub struct Session {
     pub generation: u64,
     pub epoch: u64,
     pub cancelled: AtomicBool,
-    voice: bool,
+    voice: VoiceControl,
     limit: usize,
     queue: Mutex<Queue>,
     wake: Condvar,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceControl {
+    Off,
+    FinishOnly,
+    WakeStarted,
 }
 #[derive(Default)]
 struct Queue {
@@ -57,9 +63,9 @@ struct Queue {
 impl Session {
     #[cfg(test)]
     pub fn new(generation: u64, epoch: u64, seconds: u32) -> Self {
-        Self::with_voice(generation, epoch, seconds, false)
+        Self::with_voice(generation, epoch, seconds, VoiceControl::Off)
     }
-    pub fn with_voice(generation: u64, epoch: u64, seconds: u32, voice: bool) -> Self {
+    pub fn with_voice(generation: u64, epoch: u64, seconds: u32, voice: VoiceControl) -> Self {
         Self {
             generation,
             epoch,
@@ -71,7 +77,10 @@ impl Session {
         }
     }
     pub fn voice_started(&self) -> bool {
-        self.voice
+        self.voice == VoiceControl::WakeStarted
+    }
+    pub fn voice_finish_enabled(&self) -> bool {
+        self.voice != VoiceControl::Off
     }
     // Called only from the native conversion queue, never the realtime tap.
     // Returns true when the captured-sample limit is reached.
@@ -82,7 +91,7 @@ impl Session {
         }
         let count = samples.len().min(self.limit - q.total);
         if count > 0 {
-            if self.voice {
+            if self.voice_finish_enabled() {
                 let start = q.total;
                 for (i, sample) in samples[..count].iter().enumerate() {
                     q.frame_energy += sample * sample;
@@ -268,7 +277,7 @@ where
             session.check()?;
             let part = infer(context.as_mut().unwrap(), &audio)?;
             session.check()?;
-            if session.voice
+            if session.voice_finish_enabled()
                 && audio.len() <= 4 * RATE
                 && standalone_finish(&part)
                 && boundary.is_some_and(|end| session.claim_voice_finish(end))
@@ -282,7 +291,7 @@ where
         Ok(false)
     };
     while let Some(audio) = session.next()? {
-        for (chunk, end) in segmenter.push_with_pause(&audio, session.voice) {
+        for (chunk, end) in segmenter.push_with_pause(&audio, session.voice_finish_enabled()) {
             if process(chunk, Some(end))? {
                 voice_finish();
                 session.check()?;
@@ -299,7 +308,7 @@ mod tests {
     use super::*;
     use std::sync::{mpsc, Arc};
     #[test]
-    fn voice_finish_consumes_only_an_isolated_command_for_a_voice_session() {
+    fn voice_finish_consumes_only_an_isolated_command_for_an_opted_in_session() {
         for (voice, command, pause, expected_finish, expected) in [
             (true, "Send it.", true, true, "A draft."),
             (
@@ -312,7 +321,13 @@ mod tests {
             (true, "Send it.", false, false, "A draft. Send it."),
             (false, "Send it.", true, false, "A draft. Send it."),
         ] {
-            let session = Session::with_voice(1, 1, 120, voice);
+            let mode = if voice {
+                VoiceControl::FinishOnly
+            } else {
+                VoiceControl::Off
+            };
+            let session = Session::with_voice(1, 1, 120, mode);
+            assert!(!session.voice_started());
             let mut audio = speech(8 * RATE);
             audio.extend(vec![0.; 11_200]);
             audio.extend(speech(RATE / 2));
@@ -344,7 +359,8 @@ mod tests {
     }
     #[test]
     fn voice_finish_does_not_discard_speech_captured_during_inference() {
-        let session = Session::with_voice(1, 1, 120, true);
+        let session = Session::with_voice(1, 1, 120, VoiceControl::WakeStarted);
+        assert!(session.voice_started());
         let mut audio = speech(RATE / 2);
         audio.extend(vec![0.; 11_200]);
         session.push(&audio);

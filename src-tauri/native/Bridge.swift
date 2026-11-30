@@ -301,6 +301,7 @@ private final class WakeListener {
     var pendingUntil: TimeInterval = 0
     var candidate: UUID?
     var device: AudioDeviceID?
+    var reason: Int32 = 0
 
     @discardableResult func stop() -> Bool {
         identity = nil; owner = nil; candidate = nil
@@ -318,30 +319,34 @@ private final class WakeListener {
         return engine == nil
     }
 
-    func tick(_ eligible: @escaping @convention(c) () -> Bool, _ epoch: @escaping @convention(c) () -> UInt64, _ detected: @escaping @convention(c) (UInt64, UInt64) -> Void) {
+    func tick(_ eligibility: @escaping @convention(c) () -> Int32, _ epoch: @escaping @convention(c) () -> UInt64, _ detected: @escaping @convention(c) (UInt64, UInt64) -> Void) {
         guard enabled else {
             if stop() { timer?.invalidate(); timer = nil }
             return
         }
+        let allowed = eligibility()
         let app = NSWorkspace.shared.frontmostApplication
         let live = ShortcutTarget(pid: app?.processIdentifier ?? 0, bundle: app?.bundleIdentifier)
         let now = ProcessInfo.processInfo.systemUptime
-        guard eligible(), recorder == nil, !audioBusy, !IsSecureEventInputEnabled(),
+        guard allowed >= 0, recorder == nil, !audioBusy, !IsSecureEventInputEnabled(),
               permissions() & 3 == 3, workflow.external(bundle: live.bundle, own: live.pid == getpid()),
-              live.pid > 0, SFSpeechRecognizer.authorizationStatus() == .authorized else { stop(); return }
+              live.pid > 0, SFSpeechRecognizer.authorizationStatus() == .authorized else { stop(); reason = 0; return }
         if let engine {
             var running = ObjCBool(false)
             if owner != live || now >= deadline || hardware.sync(execute: { HFCaptureRunning(engine, &running) != nil }) || !running.boolValue
                 || (try? Microphones.resolve(nil)) != device { stop() }
         }
-        guard engine == nil, now >= retryAfter, now >= pendingUntil else { return }
+        // Contention is not a lifecycle transition. Never start from an unknown
+        // snapshot, but don't drop PCM on a concurrent status/settings read.
+        guard allowed == 1, engine == nil, now >= retryAfter, now >= pendingUntil else { return }
         guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US")),
-              recognizer.isAvailable, recognizer.supportsOnDeviceRecognition else { return }
+              recognizer.supportsOnDeviceRecognition else { reason = 1; return }
         let session = UUID()
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.requiresOnDeviceRecognition = true
         request.shouldReportPartialResults = true
         request.contextualStrings = ["Hey Free"]
+        request.taskHint = .confirmation
         let prepared: (AVAudioEngine, AVAudioInputNode, AudioDeviceID, AVAudioFormat)? = hardware.sync {
             var engine: AVAudioEngine?, input: AVAudioInputNode?, format: AVAudioFormat?
             guard HFAudioEngineCreate(&engine) == nil, let engine, let device = try? Microphones.resolve(nil),
@@ -350,7 +355,7 @@ private final class WakeListener {
                   format.sampleRate > 0, format.channelCount > 0 else { return nil }
             return (engine, input, device, format)
         }
-        guard let (engine, input, device, format) = prepared else { retryAfter = now + 3; return }
+        guard let (engine, input, device, format) = prepared else { reason = 2; retryAfter = now + 3; return }
         self.engine = engine; self.input = input; self.request = request; self.recognizer = recognizer
         self.device = device
         identity = session; owner = live; deadline = now + 25
@@ -362,19 +367,19 @@ private final class WakeListener {
                 guard let self, self.identity == session else { return }
                 guard match, error == nil else {
                     self.candidate = nil
-                    if terminal { self.stop(); self.retryAfter = ProcessInfo.processInfo.systemUptime + 1 }
+                    if terminal { self.stop(); self.reason = error == nil ? 0 : 3; self.retryAfter = ProcessInfo.processInfo.systemUptime + 1 }
                     return
                 }
                 guard self.candidate == nil else { return }
-                guard receivedEpoch == epoch(), eligible(), !IsSecureEventInputEnabled(),
+                guard receivedEpoch == epoch(), eligibility() == 1, !IsSecureEventInputEnabled(),
                       let field = focused(live.pid, stage: "wake"), fieldStatus(field) == .sent,
-                      receivedEpoch == epoch(), self.identity == session else { return }
+                      receivedEpoch == epoch(), self.identity == session else { self.reason = 4; return }
                 let candidate = UUID()
                 self.candidate = candidate
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
                     guard let self, self.identity == session, self.candidate == candidate else { return }
                     let app = NSWorkspace.shared.frontmostApplication
-                    guard receivedEpoch == epoch(), eligible(), recorder == nil, !audioBusy, !IsSecureEventInputEnabled(),
+                    guard receivedEpoch == epoch(), eligibility() == 1, recorder == nil, !audioBusy, !IsSecureEventInputEnabled(),
                           SFSpeechRecognizer.authorizationStatus() == .authorized,
                           (try? Microphones.resolve(nil)) == device,
                           app?.processIdentifier == live.pid, app?.bundleIdentifier == live.bundle,
@@ -382,7 +387,7 @@ private final class WakeListener {
                     self.pendingUntil = ProcessInfo.processInfo.systemUptime + 2
                     guard self.stop() else { return }
                     guard let current = focused(live.pid, stage: "wake"), CFEqual(current, field), fieldStatus(current) == .sent,
-                          receivedEpoch == epoch(), eligible(), !IsSecureEventInputEnabled(),
+                          receivedEpoch == epoch(), eligibility() == 1, !IsSecureEventInputEnabled(),
                           NSWorkspace.shared.frontmostApplication?.processIdentifier == live.pid else { return }
                     freezeShortcutTarget()
                     voiceTarget = (shortcutTicket, field)
@@ -396,8 +401,8 @@ private final class WakeListener {
             HFCaptureInstall(input, format, { buffer, _ in gate.forward { request.append(buffer) } }) != nil
                 || HFCapturePrepare(engine) != nil || HFCaptureStart(engine) != nil
         }) {
-            stop(); retryAfter = now + 3
-        }
+            stop(); reason = 2; retryAfter = now + 3
+        } else { reason = 0 }
     }
 }
 private func matchesWakePhrase(_ transcription: SFTranscription) -> Bool {
@@ -417,7 +422,7 @@ private func matchesWakePhrase(_ transcription: SFTranscription) -> Bool {
 }
 private let wakeListener = WakeListener()
 
-@_cdecl("hf_voice_listener") public func voiceListener(_ enabled: Bool, _ eligible: @escaping @convention(c) () -> Bool, _ epoch: @escaping @convention(c) () -> UInt64, _ detected: @escaping @convention(c) (UInt64, UInt64) -> Void) -> Bool {
+@_cdecl("hf_voice_listener") public func voiceListener(_ enabled: Bool, _ eligible: @escaping @convention(c) () -> Int32, _ epoch: @escaping @convention(c) () -> UInt64, _ detected: @escaping @convention(c) (UInt64, UInt64) -> Void) -> Bool {
     main {
         wakeListener.enabled = enabled
         if !enabled {
@@ -448,6 +453,7 @@ private let wakeListener = WakeListener()
 }
 
 @_cdecl("hf_voice_armed") public func voiceArmed() -> Bool { main { wakeListener.identity != nil } }
+@_cdecl("hf_voice_reason") public func voiceReason() -> Int32 { main { wakeListener.reason } }
 @_cdecl("hf_voice_retiring") public func voiceRetiring() -> Bool { main { wakeListener.engine != nil && wakeListener.identity == nil } }
 @_cdecl("hf_voice_suspend") public func voiceSuspend() -> Bool { main { voiceTarget = nil; return wakeListener.stop() } }
 

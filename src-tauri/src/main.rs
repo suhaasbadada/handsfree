@@ -266,15 +266,16 @@ enum Control {
     Complete(Arc<streaming::Session>, Result<String, String>),
 }
 #[cfg(target_os = "macos")]
-extern "C" fn voice_eligible() -> bool {
+extern "C" fn voice_eligible() -> i32 {
     if APP.get().is_none() || updater::busy() || SHORTCUT_CAPTURE.load(Ordering::Acquire) {
-        return false;
+        return -1;
     }
     // Main-thread timer must never wait on Inner, whose owner can require AppKit.
-    state()
-        .inner
-        .try_lock()
-        .is_ok_and(|inner| voice_admission(&inner))
+    match state().inner.try_lock() {
+        Ok(inner) if voice_admission(&inner) => 1,
+        Err(std::sync::TryLockError::WouldBlock) => 0,
+        _ => -1,
+    }
 }
 #[cfg(target_os = "macos")]
 fn voice_admission(inner: &Inner) -> bool {
@@ -290,7 +291,7 @@ extern "C" fn voice_epoch() -> u64 {
 }
 #[cfg(target_os = "macos")]
 extern "C" fn voice_detected(receipt: u64, epoch: u64) {
-    if receipt != 0 && CANCELLATION.allows(epoch) && voice_eligible() {
+    if receipt != 0 && CANCELLATION.allows(epoch) && voice_eligible() == 1 {
         enqueue_at(Control::VoiceStart(receipt), epoch);
     }
 }
@@ -463,11 +464,12 @@ fn refresh_status() -> Status {
     let hook_reason = unsafe { hf_hook_reason() };
     let s = state();
     #[cfg(target_os = "macos")]
-    let (voice_armed, voice_permission, voice_retiring) = unsafe {
+    let (voice_armed, voice_permission, voice_retiring, voice_reason) = unsafe {
         (
             hf_voice_armed(),
             hf_voice_permission(false),
             hf_voice_retiring(),
+            hf_voice_reason(),
         )
     };
     #[cfg(target_os = "macos")]
@@ -534,6 +536,10 @@ fn refresh_status() -> Status {
                 (_, _, 4, _) => "unavailable",
                 (_, _, 2, _) => "permission",
                 (_, _, _, true) => "system_input_required",
+                (_, _, _, _) if voice_reason == 1 => "unavailable",
+                (_, _, _, _) if voice_reason == 2 => "input_error",
+                (_, _, _, _) if voice_reason == 3 => "recognition_error",
+                (_, _, _, _) if voice_reason == 4 => "field_required",
                 (_, true, _, _) => "listening",
                 _ => "waiting",
             }
@@ -574,6 +580,7 @@ fn write_diagnostic(
         "focus_lookup": platform::focus_diagnostic(),
         "hook_reason": match hook_reason { 1 => "connected", 2 => "input_monitoring_preflight_denied", 3 => "event_tap_creation_failed", 4 => "run_loop_source_creation_failed", 5 => "event_tap_disabled", 101 => "windows_hotkey_registration_failed", 102 => "windows_escape_hook_failed", 103 => "windows_message_loop_failed", _ => "not_attempted" },
         "model_ready": status.model_ready,
+        "voice_state": status.voice_state,
         "model_path": model_path(s),
         "model_file_bytes": fs::metadata(model_path(s)).ok().map(|m| m.len()),
         "model_expected_bytes": MODEL_SIZE,
@@ -1651,14 +1658,24 @@ fn recording_command_with_origin(
         }
     }
     let limit = inner.store.recording_limit;
+    let voice_control = if voice {
+        streaming::VoiceControl::WakeStarted
+    } else if cfg!(target_os = "macos") && inner.store.voice_activation {
+        streaming::VoiceControl::FinishOnly
+    } else {
+        streaming::VoiceControl::Off
+    };
     let session = Arc::new(streaming::Session::with_voice(
-        generation, epoch, limit, voice,
+        generation,
+        epoch,
+        limit,
+        voice_control,
     ));
     if !INGRESS.lock().unwrap().start(session.clone()) {
         return;
     }
     inner.status.phase = "recording".into();
-    inner.status.message = if voice {
+    inner.status.message = if session.voice_finish_enabled() {
         "Pause, then say Send it to finish. Escape cancels.".into()
     } else if inner.store.recording_mode == storage::RecordingMode::PushToTalk {
         format!(

@@ -554,6 +554,9 @@ function renderMode() {
     denied: 'Allow Speech Recognition in macOS Privacy & Security.',
     system_input_required: 'Choose System default as the microphone to listen.',
     retiring: 'Microphone listener is still shutting down.',
+    input_error: 'Could not start the wake listener on the system microphone.',
+    recognition_error: 'On-device recognition stopped. Retrying locally.',
+    field_required: 'Focus a supported text field in another app, then say Hey Free.',
   };
   const hint = voiceHints[current?.voice_state ?? 'off'] ?? '';
   if (el('voice-state').textContent !== hint) el('voice-state').textContent = hint;
