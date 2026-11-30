@@ -137,6 +137,7 @@ fn build_macos() {
         "CoreGraphics",
         "QuartzCore",
         "ServiceManagement",
+        "Speech",
     ] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }

@@ -167,6 +167,17 @@ precondition(routed(.keyDown, gesture: &capsuleHold, repeatEvent: true) == nil)
 precondition(routed(.keyUp, gesture: &capsuleHold) == nil)
 print("Production hold event routing: own tray/menu and cue-wait retained; external clicks, repeats, release and focus watch passed without UI")
 
+do {
+    let gate = WakeAudioGate()
+    var forwarded = 0
+    gate.forward { forwarded += 1 }
+    gate.close()
+    gate.forward { forwarded += 1 }
+    gate.close()
+    precondition(forwarded == 1)
+    print("Wake audio gate revokes forwarding before native retirement")
+}
+
 for cancel in [false, true] {
     var hold = HoldGesture()
     precondition(hold.key(down: true, valid: true) == 1)

@@ -128,6 +128,9 @@ async fn acquire_update_idle() -> Result<updater::InstallLease, String> {
         // starts share this FIFO. No lock survives this closure or native calls.
         let lease = updater::InstallLease::acquire()?;
         drop(inner);
+        if !unsafe { hf_voice_suspend() } {
+            return Err("Could not stop the voice listener. Turn off voice activation before updating.".into());
+        }
         // A tap held before confirmation must never fire after a failed update.
         GESTURE.lock().unwrap().event_with_epoch(6, Instant::now(), CANCELLATION.current());
         Ok(lease)
@@ -247,6 +250,8 @@ extern "C" fn delivery_allowed(epoch: u64) -> bool {
 }
 enum Control {
     #[cfg(target_os = "macos")]
+    VoiceStart(u64),
+    #[cfg(target_os = "macos")]
     ShortcutPress(hold::Key, u64),
     #[cfg(target_os = "macos")]
     ShortcutToggle(u64),
@@ -259,6 +264,35 @@ enum Control {
     Cancel,
     Finish(Option<u64>),
     Complete(Arc<streaming::Session>, Result<String, String>),
+}
+#[cfg(target_os = "macos")]
+extern "C" fn voice_eligible() -> bool {
+    if APP.get().is_none() || updater::busy() || SHORTCUT_CAPTURE.load(Ordering::Acquire) {
+        return false;
+    }
+    // Main-thread timer must never wait on Inner, whose owner can require AppKit.
+    state()
+        .inner
+        .try_lock()
+        .is_ok_and(|inner| voice_admission(&inner))
+}
+#[cfg(target_os = "macos")]
+fn voice_admission(inner: &Inner) -> bool {
+    inner.store.voice_activation
+        && inner.store.microphone_uid.is_none()
+        && inner.status.model_ready
+        && inner.practice.is_none()
+        && shortcut_edit_allowed(&inner.status.phase)
+}
+#[cfg(target_os = "macos")]
+extern "C" fn voice_epoch() -> u64 {
+    CANCELLATION.current()
+}
+#[cfg(target_os = "macos")]
+extern "C" fn voice_detected(receipt: u64, epoch: u64) {
+    if receipt != 0 && CANCELLATION.allows(epoch) && voice_eligible() {
+        enqueue_at(Control::VoiceStart(receipt), epoch);
+    }
 }
 fn enqueue(control: Control) {
     // Invalidate before touching the state mutex or waiting for FIFO execution.
@@ -300,6 +334,8 @@ struct Status {
     microphone_uid: Option<String>,
     recording_mode: storage::RecordingMode,
     compatibility_paste: bool,
+    voice_activation: bool,
+    voice_state: &'static str,
     shortcut: shortcut::Shortcut,
     shortcut_label: String,
     stats: storage::Stats,
@@ -427,6 +463,14 @@ fn refresh_status() -> Status {
     let hook_reason = unsafe { hf_hook_reason() };
     let s = state();
     #[cfg(target_os = "macos")]
+    let (voice_armed, voice_permission, voice_retiring) = unsafe {
+        (
+            hf_voice_armed(),
+            hf_voice_permission(false),
+            hf_voice_retiring(),
+        )
+    };
+    #[cfg(target_os = "macos")]
     let (audio_identity, audio_snapshot) = {
         let identity = {
             let inner = s.inner.lock().unwrap();
@@ -473,6 +517,28 @@ fn refresh_status() -> Status {
         }
     }
     let mut snapshot = inner.status.clone();
+    #[cfg(target_os = "macos")]
+    {
+        snapshot.voice_activation = inner.store.voice_activation;
+        snapshot.voice_state = if voice_retiring {
+            "retiring"
+        } else {
+            match (
+                inner.store.voice_activation,
+                voice_armed,
+                voice_permission,
+                inner.store.microphone_uid.is_some(),
+            ) {
+                (false, _, _, _) => "off",
+                (_, _, 3, _) => "denied",
+                (_, _, 4, _) => "unavailable",
+                (_, _, 2, _) => "permission",
+                (_, _, _, true) => "system_input_required",
+                (_, true, _, _) => "listening",
+                _ => "waiting",
+            }
+        };
+    }
     snapshot.practice_capture =
         inner.practice.is_some() && matches!(snapshot.phase.as_str(), "recording" | "processing");
     drop(inner);
@@ -972,6 +1038,43 @@ async fn set_compatibility_paste(enabled: bool) -> Result<(), String> {
     })
     .await
 }
+#[cfg(target_os = "macos")]
+#[tauri::command]
+async fn set_voice_activation(enabled: bool) -> Result<(), String> {
+    configure(move || {
+        if enabled && unsafe { hf_voice_permission(false) } == 4 {
+            return Err("On-device English speech recognition is unavailable on this Mac.".into());
+        }
+        let s = state();
+        let mut inner = s.inner.lock().unwrap();
+        if !shortcut_edit_allowed(&inner.status.phase) || SHORTCUT_CAPTURE.load(Ordering::Acquire) {
+            return Err("Finish recording before changing voice activation.".into());
+        }
+        if enabled && inner.store.microphone_uid.is_some() {
+            return Err(
+                "Select System default as the microphone before enabling voice activation.".into(),
+            );
+        }
+        let mut updated = inner.store.clone();
+        updated.voice_activation = enabled;
+        storage::save(&s.directory.join("usage.json"), &updated)?;
+        inner.store = updated;
+        drop(inner);
+        unsafe {
+            if !hf_voice_listener(enabled, voice_eligible, voice_epoch, voice_detected) {
+                return Err(
+                    "Voice activation is disabled. The microphone listener is still shutting down."
+                        .into(),
+                );
+            }
+            if enabled {
+                hf_voice_permission(true);
+            }
+        }
+        Ok(())
+    })
+    .await
+}
 #[tauri::command]
 async fn set_recording_mode(mode: storage::RecordingMode) -> Result<(), String> {
     configure(move || {
@@ -1437,6 +1540,16 @@ fn recording_command_with_receipt(
     practice: Option<u64>,
     receipt: u64,
 ) {
+    recording_command_with_origin(finish, epoch, press, practice, receipt, false);
+}
+fn recording_command_with_origin(
+    finish: Option<Option<u64>>,
+    epoch: u64,
+    press: Option<hold::Key>,
+    practice: Option<u64>,
+    receipt: u64,
+    voice: bool,
+) {
     #[cfg(not(target_os = "macos"))]
     let _ = receipt;
     if !CANCELLATION.allows(epoch) {
@@ -1446,6 +1559,10 @@ fn recording_command_with_receipt(
     let mut inner = s.inner.lock().unwrap();
     #[cfg(target_os = "macos")]
     if updater::busy() {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    if voice && (!voice_admission(&inner) || SHORTCUT_CAPTURE.load(Ordering::Acquire)) {
         return;
     }
     if practice.is_none() && (inner.practice.is_some() || PRACTICE.lock().unwrap().active.is_some())
@@ -1534,12 +1651,16 @@ fn recording_command_with_receipt(
         }
     }
     let limit = inner.store.recording_limit;
-    let session = Arc::new(streaming::Session::new(generation, epoch, limit));
+    let session = Arc::new(streaming::Session::with_voice(
+        generation, epoch, limit, voice,
+    ));
     if !INGRESS.lock().unwrap().start(session.clone()) {
         return;
     }
     inner.status.phase = "recording".into();
-    inner.status.message = if inner.store.recording_mode == storage::RecordingMode::PushToTalk {
+    inner.status.message = if voice {
+        "Pause, then say Send it to finish. Escape cancels.".into()
+    } else if inner.store.recording_mode == storage::RecordingMode::PushToTalk {
         format!(
             "Release {} to finish, Escape to cancel. Maximum {} minutes.",
             inner.store.shortcut.label(),
@@ -1573,6 +1694,7 @@ fn recording_command_with_receipt(
             recording_elapsed,
             delivery_allowed,
             capture_audio,
+            voice,
         )
     };
     #[cfg(not(target_os = "macos"))]
@@ -1722,14 +1844,15 @@ fn complete_transcription(session: Arc<streaming::Session>, result: Result<Strin
             }
             // Submitted Paste is not acknowledged by macOS: never copy again
             // after submission. Refusals keep the same insertion-safe text.
-            let copy_result = if logic::should_copy_fallback(&text, result) {
-                match cstring(&text) {
-                    Ok(p) => unsafe { hf_copy_fallback(p.as_ptr(), epoch, delivery_allowed) },
-                    Err(_) => -1,
-                }
-            } else {
-                -1
-            };
+            let copy_result =
+                if !session.voice_started() && logic::should_copy_fallback(&text, result) {
+                    match cstring(&text) {
+                        Ok(p) => unsafe { hf_copy_fallback(p.as_ptr(), epoch, delivery_allowed) },
+                        Err(_) => -1,
+                    }
+                } else {
+                    -1
+                };
             let mut inner = s.inner.lock().unwrap();
             if inner.generation != generation {
                 return;
@@ -1807,7 +1930,7 @@ unsafe extern "C" fn inference_aborted(data: *mut std::ffi::c_void) -> bool {
 }
 
 fn infer(session: &Arc<streaming::Session>, model: &Path) -> Result<String, String> {
-    streaming::run(
+    streaming::run_with_voice(
         session,
         || {
             let mut context_params = WhisperContextParameters::default();
@@ -1855,6 +1978,7 @@ fn infer(session: &Arc<streaming::Session>, model: &Path) -> Result<String, Stri
             }
             Ok(logic::insertion_text(&output))
         },
+        || enqueue_at(Control::Finish(Some(session.generation)), session.epoch),
     )
 }
 
@@ -2112,6 +2236,8 @@ fn main() {
             set_shortcut,
             set_recording_mode,
             set_compatibility_paste,
+            #[cfg(target_os = "macos")]
+            set_voice_activation,
             capture_shortcut,
             preview_sound,
             reset_stats
@@ -2189,6 +2315,8 @@ fn main() {
                         microphone_uid: store.microphone_uid.clone(),
                         recording_mode: store.recording_mode,
                         compatibility_paste: store.compatibility_paste,
+                        voice_activation: store.voice_activation,
+                        voice_state: "off",
                         shortcut: store.shortcut.clone(),
                         shortcut_label: store.shortcut.label(),
                         stats: store.stats.clone(),
@@ -2207,10 +2335,21 @@ fn main() {
             let _ = EXECUTABLE_HASH.set(executable_hash);
             let (sender, receiver) = std::sync::mpsc::channel();
             let _ = CONTROLS.set(sender);
+            #[cfg(target_os = "macos")]
+            {
+                let enabled = state().inner.lock().unwrap().store.voice_activation;
+                unsafe {
+                    hf_voice_listener(enabled, voice_eligible, voice_epoch, voice_detected);
+                }
+            }
             // Preserve Fn / Escape ordering; inference runs off this executor.
             std::thread::spawn(move || {
                 for (control, epoch) in receiver {
                     match control {
+                        #[cfg(target_os = "macos")]
+                        Control::VoiceStart(receipt) => {
+                            recording_command_with_origin(None, epoch, None, None, receipt, true);
+                        }
                         #[cfg(target_os = "macos")]
                         Control::ShortcutToggle(receipt) => {
                             recording_command_with_receipt(None, epoch, None, None, receipt)

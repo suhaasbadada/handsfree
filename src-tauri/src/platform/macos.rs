@@ -29,7 +29,18 @@ unsafe extern "C" {
         elapsed: extern "C" fn(u64, u64) -> f64,
         allowed: extern "C" fn(u64) -> bool,
         sink: extern "C" fn(u64, u64, *const f32, i32),
+        voice: bool,
     ) -> bool;
+    pub fn hf_voice_listener(
+        enabled: bool,
+        eligible: extern "C" fn() -> bool,
+        epoch: extern "C" fn() -> u64,
+        detected: extern "C" fn(u64, u64),
+    ) -> bool;
+    pub fn hf_voice_permission(prompt: bool) -> i32;
+    pub fn hf_voice_armed() -> bool;
+    pub fn hf_voice_retiring() -> bool;
+    pub fn hf_voice_suspend() -> bool;
     fn hf_microphones(buffer: *mut u8, capacity: i32) -> i32;
     pub fn hf_sounds(enabled: bool);
     pub fn hf_sound_volume(volume: f32);

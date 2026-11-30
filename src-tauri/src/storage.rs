@@ -81,6 +81,8 @@ pub struct Store {
     pub excluded_bundle_ids: Vec<String>,
     #[serde(deserialize_with = "read_compatibility_paste")]
     pub compatibility_paste: bool,
+    #[serde(deserialize_with = "read_compatibility_paste")]
+    pub voice_activation: bool,
     #[serde(deserialize_with = "read_recording_mode")]
     pub recording_mode: RecordingMode,
     #[serde(deserialize_with = "read_shortcut")]
@@ -214,6 +216,7 @@ impl Default for Store {
             appearance: Appearance::System,
             excluded_bundle_ids: Vec::new(),
             compatibility_paste: false,
+            voice_activation: false,
             recording_mode: RecordingMode::default(),
             shortcut: crate::shortcut::Shortcut::default(),
             sound_style: "clean".into(),

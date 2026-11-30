@@ -39,6 +39,7 @@ pub struct Session {
     pub generation: u64,
     pub epoch: u64,
     pub cancelled: AtomicBool,
+    voice: bool,
     limit: usize,
     queue: Mutex<Queue>,
     wake: Condvar,
@@ -50,17 +51,27 @@ struct Queue {
     done: bool,
     error: Option<String>,
     limit_reported: bool,
+    last_voice: usize,
+    frame_energy: f32,
 }
 impl Session {
+    #[cfg(test)]
     pub fn new(generation: u64, epoch: u64, seconds: u32) -> Self {
+        Self::with_voice(generation, epoch, seconds, false)
+    }
+    pub fn with_voice(generation: u64, epoch: u64, seconds: u32, voice: bool) -> Self {
         Self {
             generation,
             epoch,
             cancelled: AtomicBool::new(false),
+            voice,
             limit: seconds as usize * RATE,
             queue: Mutex::new(Queue::default()),
             wake: Condvar::new(),
         }
+    }
+    pub fn voice_started(&self) -> bool {
+        self.voice
     }
     // Called only from the native conversion queue, never the realtime tap.
     // Returns true when the captured-sample limit is reached.
@@ -71,6 +82,19 @@ impl Session {
         }
         let count = samples.len().min(self.limit - q.total);
         if count > 0 {
+            if self.voice {
+                let start = q.total;
+                for (i, sample) in samples[..count].iter().enumerate() {
+                    q.frame_energy += sample * sample;
+                    let position = start + i + 1;
+                    if position.is_multiple_of(320) {
+                        if q.frame_energy / 320. > 0.000_004 {
+                            q.last_voice = position;
+                        }
+                        q.frame_energy = 0.;
+                    }
+                }
+            }
             q.audio.push_back(samples[..count].to_vec());
             q.total += count;
         }
@@ -78,6 +102,21 @@ impl Session {
         q.limit_reported |= full;
         self.wake.notify_one();
         full
+    }
+    fn claim_voice_finish(&self, boundary: usize) -> bool {
+        let mut q = self.queue.lock().unwrap();
+        if self.cancelled.load(Ordering::Acquire)
+            || q.done
+            || q.limit_reported
+            || q.last_voice > boundary
+            || (q.total > boundary && q.frame_energy > 0.000_004 * 320.)
+        {
+            return false;
+        }
+        q.done = true;
+        q.audio.clear();
+        self.wake.notify_all();
+        true
     }
     pub fn finish(&self, error: Option<String>) {
         let mut q = self.queue.lock().unwrap();
@@ -133,11 +172,20 @@ pub struct Segmenter {
     pending: Vec<f32>,
     quiet: usize,
     frame: Vec<f32>,
+    position: usize,
 }
 impl Segmenter {
+    #[cfg(test)]
     pub fn push(&mut self, samples: &[f32]) -> Vec<Vec<f32>> {
+        self.push_with_pause(samples, false)
+            .into_iter()
+            .map(|(audio, _)| audio)
+            .collect()
+    }
+    fn push_with_pause(&mut self, samples: &[f32], voice: bool) -> Vec<(Vec<f32>, usize)> {
         let mut chunks = Vec::new();
         for &sample in samples {
+            self.position += 1;
             self.frame.push(sample);
             if self.frame.len() == 320 {
                 let energy = self.frame.iter().map(|v| v * v).sum::<f32>() / 320.;
@@ -147,8 +195,14 @@ impl Segmenter {
                     0
                 };
                 self.pending.append(&mut self.frame);
-                if self.pending.len() >= 8 * RATE && self.quiet >= 11_200 {
-                    chunks.push(std::mem::take(&mut self.pending));
+                if (voice || self.pending.len() >= 8 * RATE) && self.quiet >= 11_200 {
+                    if voice && !voiced(&self.pending) {
+                        // Keep only a little leading silence between utterances.
+                        self.pending.clear();
+                        self.quiet = 0;
+                        continue;
+                    }
+                    chunks.push((std::mem::take(&mut self.pending), self.position));
                     self.quiet = 0;
                 }
             }
@@ -170,7 +224,30 @@ pub fn voiced(samples: &[f32]) -> bool {
         .count()
         >= 3
 }
-pub fn run<C, L, F>(session: &Session, load: L, mut infer: F) -> Result<String, String>
+fn standalone_finish(text: &str) -> bool {
+    let text = text.trim();
+    let text = text.strip_suffix(['.', '!', '?']).unwrap_or(text);
+    let mut words = text.split_ascii_whitespace();
+    words.next().is_some_and(|v| v.eq_ignore_ascii_case("send"))
+        && words.next().is_some_and(|v| v.eq_ignore_ascii_case("it"))
+        && words.next().is_none()
+}
+
+#[cfg(test)]
+pub fn run<C, L, F>(session: &Session, load: L, infer: F) -> Result<String, String>
+where
+    L: FnOnce() -> Result<C, String>,
+    F: FnMut(&mut C, &[f32]) -> Result<String, String>,
+{
+    run_with_voice(session, load, infer, || {})
+}
+
+pub fn run_with_voice<C, L, F>(
+    session: &Session,
+    load: L,
+    mut infer: F,
+    mut voice_finish: impl FnMut(),
+) -> Result<String, String>
 where
     L: FnOnce() -> Result<C, String>,
     F: FnMut(&mut C, &[f32]) -> Result<String, String>,
@@ -179,7 +256,7 @@ where
     let mut text = Vec::new();
     let mut load = Some(load);
     let mut context = None;
-    let mut process = |mut audio: Vec<f32>| -> Result<(), String> {
+    let mut process = |mut audio: Vec<f32>, boundary: Option<usize>| -> Result<bool, String> {
         if voiced(&audio) {
             if session.cancelled.load(Ordering::Acquire) {
                 return Err("Cancelled.".into());
@@ -191,18 +268,29 @@ where
             session.check()?;
             let part = infer(context.as_mut().unwrap(), &audio)?;
             session.check()?;
+            if session.voice
+                && audio.len() <= 4 * RATE
+                && standalone_finish(&part)
+                && boundary.is_some_and(|end| session.claim_voice_finish(end))
+            {
+                return Ok(true);
+            }
             if !part.trim().is_empty() {
                 text.push(part.trim().to_owned());
             }
         }
-        Ok(())
+        Ok(false)
     };
     while let Some(audio) = session.next()? {
-        for chunk in segmenter.push(&audio) {
-            process(chunk)?;
+        for (chunk, end) in segmenter.push_with_pause(&audio, session.voice) {
+            if process(chunk, Some(end))? {
+                voice_finish();
+                session.check()?;
+                return Ok(crate::transcript::clean(&text.join(" ")));
+            }
         }
     }
-    process(segmenter.finish())?;
+    process(segmenter.finish(), None)?;
     session.check()?;
     Ok(crate::transcript::clean(&text.join(" ")))
 }
@@ -210,6 +298,75 @@ where
 mod tests {
     use super::*;
     use std::sync::{mpsc, Arc};
+    #[test]
+    fn voice_finish_consumes_only_an_isolated_command_for_a_voice_session() {
+        for (voice, command, pause, expected_finish, expected) in [
+            (true, "Send it.", true, true, "A draft."),
+            (
+                true,
+                "I will send it tomorrow.",
+                true,
+                false,
+                "A draft. I will send it tomorrow.",
+            ),
+            (true, "Send it.", false, false, "A draft. Send it."),
+            (false, "Send it.", true, false, "A draft. Send it."),
+        ] {
+            let session = Session::with_voice(1, 1, 120, voice);
+            let mut audio = speech(8 * RATE);
+            audio.extend(vec![0.; 11_200]);
+            audio.extend(speech(RATE / 2));
+            if pause {
+                audio.extend(vec![0.; 11_200]);
+            }
+            session.push(&audio);
+            if !expected_finish && (!pause || !voice) {
+                session.finish(None);
+            }
+            let mut segments = ["A draft.", command].into_iter();
+            let mut finished = false;
+            let transcript = run_with_voice(
+                &session,
+                || Ok(()),
+                |_, _| {
+                    let part = segments.next().expect("only two voiced chunks");
+                    if !expected_finish && segments.len() == 0 {
+                        session.finish(None);
+                    }
+                    Ok(part.into())
+                },
+                || finished = true,
+            )
+            .unwrap();
+            assert_eq!(finished, expected_finish);
+            assert_eq!(transcript, expected);
+        }
+    }
+    #[test]
+    fn voice_finish_does_not_discard_speech_captured_during_inference() {
+        let session = Session::with_voice(1, 1, 120, true);
+        let mut audio = speech(RATE / 2);
+        audio.extend(vec![0.; 11_200]);
+        session.push(&audio);
+        let mut part = 0;
+        let result = run_with_voice(
+            &session,
+            || Ok(()),
+            |_, _| {
+                part += 1;
+                if part == 1 {
+                    session.push(&speech(RATE));
+                    session.finish(None);
+                    Ok("Send it.".into())
+                } else {
+                    Ok("Tomorrow morning.".into())
+                }
+            },
+            || panic!("stale command must not finish"),
+        )
+        .unwrap();
+        assert_eq!(result, "Send it. Tomorrow morning.");
+    }
     fn speech(n: usize) -> Vec<f32> {
         (0..n)
             .map(|i| if i % 2 == 0 { 0.02 } else { -0.02 })
