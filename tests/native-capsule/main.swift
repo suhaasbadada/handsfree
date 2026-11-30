@@ -170,11 +170,13 @@ print("Production hold event routing: own tray/menu and cue-wait retained; exter
 do {
     let gate = WakeAudioGate()
     var forwarded = 0
+    precondition(!gate.receivedAudio)
     gate.forward { forwarded += 1 }
+    precondition(gate.receivedAudio)
     gate.close()
     gate.forward { forwarded += 1 }
     gate.close()
-    precondition(forwarded == 1)
+    precondition(forwarded == 1 && !gate.receivedAudio)
     print("Wake audio gate revokes forwarding before native retirement")
 }
 

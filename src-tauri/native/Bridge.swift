@@ -281,16 +281,17 @@ private var currentShortcutTicket: UInt64 = 0
 final class WakeAudioGate {
     private let lock = NSLock()
     private var open = true
-    func forward(_ append: () -> Void) { lock.withLock { if open { append() } } }
+    private var forwarded = false
+    func forward(_ append: () -> Void) { lock.withLock { if open { append(); forwarded = true } } }
     func close() { lock.withLock { open = false } }
+    var receivedAudio: Bool { lock.withLock { open && forwarded } }
 }
 private final class WakeListener {
     let hardware = DispatchQueue(label: "handsfree.voice.hardware")
     var enabled = false
     var forwarder: WakeAudioGate?
     var timer: Timer?
-    var engine: AVAudioEngine?
-    var input: AVAudioInputNode?
+    var capture: AudioCapture?
     var task: SFSpeechRecognitionTask?
     var request: SFSpeechAudioBufferRecognitionRequest?
     var recognizer: SFSpeechRecognizer?
@@ -302,21 +303,16 @@ private final class WakeListener {
     var candidate: UUID?
     var device: AudioDeviceID?
     var reason: Int32 = 0
+    var pcmDeadline: TimeInterval = 0
 
     @discardableResult func stop() -> Bool {
         identity = nil; owner = nil; candidate = nil
         forwarder?.close(); forwarder = nil
-        hardware.sync {
-            if let input, HFCaptureRemove(input) == nil { self.input = nil }
-            if let engine {
-                var running = ObjCBool(true)
-                if HFCaptureStop(engine) == nil, HFCaptureRunning(engine, &running) == nil, !running.boolValue { self.engine = nil }
-            }
-        }
+        if let capture, hardware.sync(execute: { capture.retireWakeCapture() }) { self.capture = nil }
         request?.endAudio(); task?.cancel()
         request = nil; task = nil; recognizer = nil
-        if engine == nil { input = nil; device = nil }
-        return engine == nil
+        if capture == nil { device = nil }
+        return capture == nil
     }
 
     func tick(_ eligibility: @escaping @convention(c) () -> Int32, _ epoch: @escaping @convention(c) () -> UInt64, _ detected: @escaping @convention(c) (UInt64, UInt64) -> Void) {
@@ -331,14 +327,13 @@ private final class WakeListener {
         guard allowed >= 0, recorder == nil, !audioBusy, !IsSecureEventInputEnabled(),
               permissions() & 3 == 3, workflow.external(bundle: live.bundle, own: live.pid == getpid()),
               live.pid > 0, SFSpeechRecognizer.authorizationStatus() == .authorized else { stop(); reason = 0; return }
-        if let engine {
-            var running = ObjCBool(false)
-            if owner != live || now >= deadline || hardware.sync(execute: { HFCaptureRunning(engine, &running) != nil }) || !running.boolValue
-                || (try? Microphones.resolve(nil)) != device { stop() }
+        if capture != nil && (owner != live || now >= deadline || (try? Microphones.resolve(nil)) != device) { stop() }
+        if identity != nil, now >= pcmDeadline, forwarder?.receivedAudio != true {
+            stop(); reason = 2; retryAfter = now + 3
         }
         // Contention is not a lifecycle transition. Never start from an unknown
         // snapshot, but don't drop PCM on a concurrent status/settings read.
-        guard allowed == 1, engine == nil, now >= retryAfter, now >= pendingUntil else { return }
+        guard allowed == 1, capture == nil, now >= retryAfter, now >= pendingUntil else { return }
         guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US")),
               recognizer.supportsOnDeviceRecognition else { reason = 1; return }
         let session = UUID()
@@ -347,18 +342,31 @@ private final class WakeListener {
         request.shouldReportPartialResults = true
         request.contextualStrings = ["Hey Free"]
         request.taskHint = .confirmation
-        let prepared: (AVAudioEngine, AVAudioInputNode, AudioDeviceID, AVAudioFormat)? = hardware.sync {
-            var engine: AVAudioEngine?, input: AVAudioInputNode?, format: AVAudioFormat?
-            guard HFAudioEngineCreate(&engine) == nil, let engine, let device = try? Microphones.resolve(nil),
-                  HFCaptureBindInput(engine, device, &input) == nil, let input,
-                  HFCaptureFormat(input, &format) == nil, let format,
-                  format.sampleRate > 0, format.channelCount > 0 else { return nil }
-            return (engine, input, device, format)
+        guard let device = try? Microphones.resolve(nil),
+              let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false)
+        else { reason = 2; retryAfter = now + 3; return }
+        let gate = WakeAudioGate()
+        let failed: () -> Void = { [weak self] in
+            DispatchQueue.main.async {
+                guard let self, self.identity == session else { return }
+                self.stop(); self.reason = 2; self.retryAfter = ProcessInfo.processInfo.systemUptime + 3
+            }
         }
-        guard let (engine, input, device, format) = prepared else { reason = 2; retryAfter = now + 3; return }
-        self.engine = engine; self.input = input; self.request = request; self.recognizer = recognizer
+        guard let capture = hardware.sync(execute: { try? AudioCapture(generation: 0, epoch: 0) { _, _, samples, count in
+            guard count >= 0 else { failed(); return }
+            guard count > 0, let samples else { return }
+            gate.forward {
+                // Conversion owns the incoming pointer only during this callback.
+                guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: UInt32(count)),
+                      let channel = buffer.floatChannelData?[0] else { return }
+                buffer.frameLength = UInt32(count)
+                channel.update(from: samples, count: Int(count))
+                request.append(buffer)
+            }
+        } }) else { reason = 2; retryAfter = now + 3; return }
+        self.capture = capture; self.request = request; self.recognizer = recognizer
         self.device = device
-        identity = session; owner = live; deadline = now + 25
+        identity = session; owner = live; deadline = now + 25; pcmDeadline = now + 3
         task = recognizer.recognitionTask(with: request) { [weak self] result, error in
             let receivedEpoch = epoch()
             let match = result.map { matchesWakePhrase($0.bestTranscription) } == true
@@ -395,14 +403,17 @@ private final class WakeListener {
                 }
             }
         }
-        let gate = WakeAudioGate()
         forwarder = gate
         if hardware.sync(execute: {
-            HFCaptureInstall(input, format, { buffer, _ in gate.forward { request.append(buffer) } }) != nil
-                || HFCapturePrepare(engine) != nil || HFCaptureStart(engine) != nil
+            capture.routeFailed = failed
+            do {
+                try capture.prepareSession()
+                try capture.enable()
+                return true
+            } catch { return false }
         }) {
-            stop(); reason = 2; retryAfter = now + 3
-        } else { reason = 0 }
+            reason = 0
+        } else { stop(); reason = 2; retryAfter = now + 3 }
     }
 }
 private func matchesWakePhrase(_ transcription: SFTranscription) -> Bool {
@@ -452,9 +463,9 @@ private let wakeListener = WakeListener()
     }
 }
 
-@_cdecl("hf_voice_armed") public func voiceArmed() -> Bool { main { wakeListener.identity != nil } }
+@_cdecl("hf_voice_armed") public func voiceArmed() -> Bool { main { wakeListener.identity != nil && wakeListener.forwarder?.receivedAudio == true } }
 @_cdecl("hf_voice_reason") public func voiceReason() -> Int32 { main { wakeListener.reason } }
-@_cdecl("hf_voice_retiring") public func voiceRetiring() -> Bool { main { wakeListener.engine != nil && wakeListener.identity == nil } }
+@_cdecl("hf_voice_retiring") public func voiceRetiring() -> Bool { main { wakeListener.capture != nil && wakeListener.identity == nil } }
 @_cdecl("hf_voice_suspend") public func voiceSuspend() -> Bool { main { voiceTarget = nil; return wakeListener.stop() } }
 
 private var voiceTarget: (ticket: UInt64, field: AXUIElement)?

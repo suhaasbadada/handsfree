@@ -633,6 +633,13 @@ final class AudioCapture {
         preparation.revoke()
         return startup.stop()
     }
+    // The wake listener also needs to retire a capture whose startup already
+    // failed. stop() intentionally reports false for a never-started attempt.
+    func retireWakeCapture() -> Bool {
+        _ = stop()
+        var running = ObjCBool(true)
+        return startup.cleanupHealthy && HFCaptureRunning(engine, &running) == nil && !running.boolValue
+    }
     func level() -> Float { startup.level() }
     var isRecording: Bool { startup.started }
 }
