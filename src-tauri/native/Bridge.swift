@@ -5,6 +5,7 @@ import QuartzCore
 import Carbon
 import ServiceManagement
 import Speech
+import os
 
 // This is the sole production input/owner/deferred-output factory, used by both
 // record() and the explicit release probe. Trace is observation, never authority.
@@ -284,14 +285,16 @@ final class WakeAudioGate {
     private var forwarded = false
     func forward(_ append: () -> Void) { lock.withLock { if open { append(); forwarded = true } } }
     func close() { lock.withLock { open = false } }
+    var isOpen: Bool { lock.withLock { open } }
     var receivedAudio: Bool { lock.withLock { open && forwarded } }
 }
 private final class WakeListener {
-    let hardware = DispatchQueue(label: "handsfree.voice.hardware")
+    let log = Logger(subsystem: "com.handsfree.local", category: "WakeCapture")
     var enabled = false
     var forwarder: WakeAudioGate?
     var timer: Timer?
-    var capture: AudioCapture?
+    var capture: AudioSession?
+    var trace: ProductionAudioTrace?
     var task: SFSpeechRecognitionTask?
     var request: SFSpeechAudioBufferRecognitionRequest?
     var recognizer: SFSpeechRecognizer?
@@ -308,7 +311,13 @@ private final class WakeListener {
     @discardableResult func stop() -> Bool {
         identity = nil; owner = nil; candidate = nil
         forwarder?.close(); forwarder = nil
-        if let capture, hardware.sync(execute: { capture.retireWakeCapture() }) { self.capture = nil }
+        if let capture, let trace {
+            capture.stop()
+            let facts = trace.snapshot()
+            if (!trace.created || facts["cleanupPassed"] == 1), trace.engine == nil {
+                self.capture = nil; self.trace = nil
+            }
+        }
         request?.endAudio(); task?.cancel()
         request = nil; task = nil; recognizer = nil
         if capture == nil { device = nil }
@@ -349,11 +358,18 @@ private final class WakeListener {
         let failed: () -> Void = { [weak self] in
             DispatchQueue.main.async {
                 guard let self, self.identity == session else { return }
+                if let observation = self.capture?.snapshot() {
+                    self.log.error("Input failed at \(observation.failureStage ?? observation.reason, privacy: .public), code \(observation.failureCode ?? 0, privacy: .public)")
+                }
                 self.stop(); self.reason = 2; self.retryAfter = ProcessInfo.processInfo.systemUptime + 3
             }
         }
-        guard let capture = hardware.sync(execute: { try? AudioCapture(generation: 0, epoch: 0) { _, _, samples, count in
-            guard count >= 0 else { failed(); return }
+        let trace = ProductionAudioTrace()
+        let capture = AudioSession(generation: 0, epoch: 0, sounds: false,
+            authorized: { gate.isOpen }, epochAllowed: { gate.isOpen }, failure: failed, retired: { _ in })
+        let factory = productionAudioFactory(session: capture, generation: 0, epoch: 0,
+            uid: nil, profile: "clean", volume: 0, sounds: false, outputUID: nil,
+            allowed: { gate.isOpen }, authorized: { gate.isOpen }, sink: { _, _, samples, count in
             guard count > 0, let samples else { return }
             gate.forward {
                 // Conversion owns the incoming pointer only during this callback.
@@ -363,8 +379,8 @@ private final class WakeListener {
                 channel.update(from: samples, count: Int(count))
                 request.append(buffer)
             }
-        } }) else { reason = 2; retryAfter = now + 3; return }
-        self.capture = capture; self.request = request; self.recognizer = recognizer
+        }, trace: trace)
+        self.capture = capture; self.trace = trace; self.request = request; self.recognizer = recognizer
         self.device = device
         identity = session; owner = live; deadline = now + 25; pcmDeadline = now + 3
         task = recognizer.recognitionTask(with: request) { [weak self] result, error in
@@ -404,16 +420,8 @@ private final class WakeListener {
             }
         }
         forwarder = gate
-        if hardware.sync(execute: {
-            capture.routeFailed = failed
-            do {
-                try capture.prepareSession()
-                try capture.enable()
-                return true
-            } catch { return false }
-        }) {
-            reason = 0
-        } else { stop(); reason = 2; retryAfter = now + 3 }
+        reason = 0
+        capture.start(factory: factory)
     }
 }
 private func matchesWakePhrase(_ transcription: SFTranscription) -> Bool {
