@@ -29,7 +29,20 @@ unsafe extern "C" {
         elapsed: extern "C" fn(u64, u64) -> f64,
         allowed: extern "C" fn(u64) -> bool,
         sink: extern "C" fn(u64, u64, *const f32, i32),
+        voice: bool,
     ) -> bool;
+    pub fn hf_voice_listener(
+        enabled: bool,
+        eligible: extern "C" fn() -> i32,
+        epoch: extern "C" fn() -> u64,
+        detected: extern "C" fn(u64, u64),
+    ) -> bool;
+    pub fn hf_voice_permission(prompt: bool) -> i32;
+    pub fn hf_voice_armed() -> bool;
+    pub fn hf_voice_reason() -> i32;
+    fn hf_voice_diagnostic(buffer: *mut u8, capacity: i32) -> i32;
+    pub fn hf_voice_retiring() -> bool;
+    pub fn hf_voice_suspend() -> bool;
     fn hf_microphones(buffer: *mut u8, capacity: i32) -> i32;
     pub fn hf_sounds(enabled: bool);
     pub fn hf_sound_volume(volume: f32);
@@ -127,6 +140,15 @@ pub fn focus_diagnostic() -> Option<serde_json::Value> {
     let mut buffer = [0u8; 4096];
     let length = unsafe { hf_focus_diagnostic(buffer.as_mut_ptr(), buffer.len() as i32) };
     if length <= 0 || length as usize > buffer.len() {
+        return None;
+    }
+    serde_json::from_slice(&buffer[..length as usize]).ok()
+}
+
+pub fn voice_diagnostic() -> Option<serde_json::Value> {
+    let mut buffer = [0u8; 512];
+    let length = unsafe { hf_voice_diagnostic(buffer.as_mut_ptr(), buffer.len() as i32) };
+    if length <= 0 || length as usize >= buffer.len() {
         return None;
     }
     serde_json::from_slice(&buffer[..length as usize]).ok()

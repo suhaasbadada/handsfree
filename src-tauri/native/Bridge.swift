@@ -4,6 +4,8 @@ import ApplicationServices
 import QuartzCore
 import Carbon
 import ServiceManagement
+import Speech
+import os
 
 // This is the sole production input/owner/deferred-output factory, used by both
 // record() and the explicit release probe. Trace is observation, never authority.
@@ -44,7 +46,11 @@ func productionAudioFactory(session: AudioSession, generation: UInt64, epoch: UI
         }
         let input = AudioSession.Operations(prepare: { try capture.prepareSession(allowed: authorized) }, enable: { try capture.enable() },
             close: { capture.closeAcceptance() }, drain: { capture.closeAndDrain() },
-            play: { _, _ in }, stopCue: {}, stop: { let healthy = capture.stop(); trace?.count(healthy ? "cleanupPassed" : "cleanupFailed") },
+            play: { _, _ in }, stopCue: {}, stop: {
+                let healthy = capture.stop()
+                trace?.count(healthy ? "cleanupPassed" : "cleanupFailed")
+                if generation == 0 && capture.certifyRetirement() { trace?.count("wakeRetirementCertified") }
+            },
             level: { capture.level() }, outputRate: { 0 }, cancel: { capture.revoke() }, formats: { capture.formatMetadata() },
             validatePrepared: { try capture.validatePrepared() }, prepareDrainCertificate: { try certificate(true) },
             prepareValidationCertificate: { try certificate(false) })
@@ -274,6 +280,283 @@ private func freezeShortcutTarget() {
     if shortcutTargets.count > 512, let oldest = shortcutTargets.keys.min() { shortcutTargets.removeValue(forKey: oldest) }
 }
 private var currentShortcutTicket: UInt64 = 0
+
+// Main-thread-owned idle listener. The timer does not grant recording authority:
+// the Rust FIFO and native original-target admission both recheck the request.
+final class WakeAudioGate {
+    private let lock = NSLock()
+    private var open = true
+    private var forwarded = false
+    func forward(_ append: () -> Void) {
+        guard isOpen else { return }
+        append()
+        lock.withLock { if open { forwarded = true } }
+    }
+    func close() { lock.withLock { open = false } }
+    var isOpen: Bool { lock.withLock { open } }
+    var receivedAudio: Bool { lock.withLock { open && forwarded } }
+}
+private final class WakeListener {
+    let log = Logger(subsystem: "com.handsfree.local", category: "WakeCapture")
+    var enabled = false
+    var forwarder: WakeAudioGate?
+    var timer: Timer?
+    var capture: AudioSession?
+    var trace: ProductionAudioTrace?
+    var task: SFSpeechRecognitionTask?
+    var request: SFSpeechAudioBufferRecognitionRequest?
+    var recognizer: SFSpeechRecognizer?
+    var identity: UUID?
+    var owner: ShortcutTarget?
+    var deadline: TimeInterval = 0
+    var retryAfter: TimeInterval = 0
+    var pendingUntil: TimeInterval = 0
+    var candidate: UUID?
+    var device: AudioDeviceID?
+    var reason: Int32 = 0
+    var pcmDeadline: TimeInterval = 0
+    private var retiring = false
+    private var retirementFailed = false
+    private var retirementWaiters: [(Bool) -> Void] = []
+    var handoffRevision: UInt64 = 0
+    // Counters live only for this process and contain no speech or target data.
+    var recognitionResults: UInt32 = 0
+    var phraseMatches: UInt32 = 0
+    var rejectedMatches: UInt32 = 0
+    var handedOff: UInt32 = 0
+
+    func stop(completion: ((Bool) -> Void)? = nil) {
+        identity = nil; owner = nil; candidate = nil
+        forwarder?.close(); forwarder = nil
+        if retirementFailed { completion?(false); return }
+        if retiring {
+            if let completion {
+                if retirementWaiters.count < 8 { retirementWaiters.append(completion) }
+                else { completion(false) }
+            }
+            return
+        }
+        guard let capture, let trace else { completion?(true); return }
+        if let completion { retirementWaiters.append(completion) }
+        retiring = true
+        capture.cancelWhenRetired(on: .main) { [weak self] in
+            guard let self, self.capture === capture else { return }
+            let facts = trace.snapshot()
+            // A revoked preparation can stop cleanly without ever having
+            // started, so successful dictation cleanup is not the wake gate.
+            if (!trace.created || facts["wakeRetirementCertified"] == 1), trace.engine == nil {
+                self.capture = nil; self.trace = nil
+            }
+            self.request?.endAudio(); self.task?.cancel()
+            self.request = nil; self.task = nil; self.recognizer = nil
+            self.device = nil
+            let waiters = self.retirementWaiters
+            self.retirementWaiters.removeAll()
+            let stopped = self.capture == nil
+            // A failed certificate is sticky. Never replace an uncertified engine.
+            self.retiring = false
+            self.retirementFailed = !stopped
+            for waiter in waiters { waiter(stopped) }
+        }
+    }
+
+    func tick(_ eligibility: @escaping @convention(c) () -> Int32, _ epoch: @escaping @convention(c) () -> UInt64, _ detected: @escaping @convention(c) (UInt64, UInt64) -> Void) {
+        guard enabled else {
+            timer?.invalidate(); timer = nil; stop()
+            return
+        }
+        let allowed = eligibility()
+        let app = NSWorkspace.shared.frontmostApplication
+        let live = ShortcutTarget(pid: app?.processIdentifier ?? 0, bundle: app?.bundleIdentifier)
+        let now = ProcessInfo.processInfo.systemUptime
+        guard allowed >= 0, recorder == nil, !audioBusy, !IsSecureEventInputEnabled(),
+              permissions() & 3 == 3, workflow.external(bundle: live.bundle, own: live.pid == getpid()),
+              live.pid > 0, SFSpeechRecognizer.authorizationStatus() == .authorized else { stop(); reason = 0; return }
+        if capture != nil && (owner != live || now >= deadline || (try? Microphones.resolve(nil)) != device) { stop() }
+        if identity != nil, now >= pcmDeadline, forwarder?.receivedAudio != true {
+            stop(); reason = 2; retryAfter = now + 3
+        }
+        // Contention is not a lifecycle transition. Never start from an unknown
+        // snapshot, but don't drop PCM on a concurrent status/settings read.
+        guard allowed == 1, capture == nil, now >= retryAfter, now >= pendingUntil else { return }
+        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US")),
+              recognizer.supportsOnDeviceRecognition else { reason = 1; return }
+        let session = UUID()
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.requiresOnDeviceRecognition = true
+        request.shouldReportPartialResults = true
+        request.contextualStrings = ["HandsFree start"]
+        request.taskHint = .confirmation
+        guard let device = try? Microphones.resolve(nil),
+              let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false)
+        else { reason = 2; retryAfter = now + 3; return }
+        let gate = WakeAudioGate()
+        let failed: () -> Void = { [weak self] in
+            DispatchQueue.main.async {
+                guard let self, self.identity == session else { return }
+                if let observation = self.capture?.snapshot() {
+                    self.log.error("Input failed at \(observation.failureStage ?? observation.reason, privacy: .public), code \(observation.failureCode ?? 0, privacy: .public)")
+                }
+                self.stop(); self.reason = 2; self.retryAfter = ProcessInfo.processInfo.systemUptime + 3
+            }
+        }
+        let trace = ProductionAudioTrace()
+        let capture = AudioSession(generation: 0, epoch: 0, sounds: false,
+            authorized: { gate.isOpen }, epochAllowed: { gate.isOpen }, failure: failed, retired: { _ in })
+        let factory = productionAudioFactory(session: capture, generation: 0, epoch: 0,
+            uid: nil, profile: "clean", volume: 0, sounds: false, outputUID: nil,
+            allowed: { gate.isOpen }, authorized: { gate.isOpen }, sink: { _, _, samples, count in
+            guard count > 0, let samples else { return }
+            gate.forward {
+                // Conversion owns the incoming pointer only during this callback.
+                guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: UInt32(count)),
+                      let channel = buffer.floatChannelData?[0] else { return }
+                buffer.frameLength = UInt32(count)
+                channel.update(from: samples, count: Int(count))
+                request.append(buffer)
+            }
+        }, trace: trace)
+        self.capture = capture; self.trace = trace; self.request = request; self.recognizer = recognizer
+        self.device = device
+        identity = session; owner = live; deadline = now + 25; pcmDeadline = now + 3
+        task = recognizer.recognitionTask(with: request) { [weak self] result, error in
+            let receivedEpoch = epoch()
+            let match = result.map { matchesWakePhrase($0.bestTranscription) } == true
+            let terminal = error != nil || result?.isFinal == true
+            let hasResult = result != nil
+            let errorCode = error.map { ($0 as NSError).code }
+            DispatchQueue.main.async {
+                guard let self, self.identity == session else { return }
+                if hasResult { self.recognitionResults &+= 1 }
+                if match { self.phraseMatches &+= 1 }
+                guard match, errorCode == nil else {
+                    self.candidate = nil
+                    if terminal {
+                        if let errorCode { self.log.info("Local recognizer ended with code \(errorCode, privacy: .public)") }
+                        self.stop(); self.reason = errorCode == nil ? 0 : 3; self.retryAfter = ProcessInfo.processInfo.systemUptime + 1
+                    }
+                    return
+                }
+                guard self.candidate == nil else { return }
+                guard receivedEpoch == epoch(), eligibility() == 1, !IsSecureEventInputEnabled(),
+                      let field = focused(live.pid, stage: "wake"), fieldStatus(field) == .sent,
+                      receivedEpoch == epoch(), self.identity == session else { self.rejectedMatches &+= 1; self.reason = 4; return }
+                let candidate = UUID()
+                self.candidate = candidate
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+                    guard let self, self.identity == session, self.candidate == candidate else { return }
+                    let app = NSWorkspace.shared.frontmostApplication
+                    guard receivedEpoch == epoch(), eligibility() == 1, recorder == nil, !audioBusy, !IsSecureEventInputEnabled(),
+                          SFSpeechRecognizer.authorizationStatus() == .authorized,
+                          (try? Microphones.resolve(nil)) == device,
+                          app?.processIdentifier == live.pid, app?.bundleIdentifier == live.bundle,
+                          workflow.external(bundle: live.bundle, own: live.pid == getpid()) else { self.rejectedMatches &+= 1; self.stop(); return }
+                    self.pendingUntil = ProcessInfo.processInfo.systemUptime + 2
+                    let revision = self.handoffRevision
+                    self.stop { stopped in
+                        guard stopped, self.handoffRevision == revision, self.enabled, recorder == nil, !audioBusy,
+                              SFSpeechRecognizer.authorizationStatus() == .authorized,
+                              (try? Microphones.resolve(nil)) == device,
+                              workflow.external(bundle: live.bundle, own: live.pid == getpid()) else { self.rejectedMatches &+= 1; return }
+                        guard let current = focused(live.pid, stage: "wake"), CFEqual(current, field), fieldStatus(current) == .sent,
+                              self.handoffRevision == revision, receivedEpoch == epoch(), eligibility() == 1, !IsSecureEventInputEnabled(),
+                              NSWorkspace.shared.frontmostApplication?.processIdentifier == live.pid else { self.rejectedMatches &+= 1; return }
+                        freezeShortcutTarget()
+                        voiceTarget = (shortcutTicket, field)
+                        self.handedOff &+= 1
+                        detected(shortcutTicket, receivedEpoch)
+                    }
+                }
+            }
+        }
+        forwarder = gate
+        reason = 0
+        capture.start(factory: factory)
+    }
+}
+// Apple may transcribe the product name as one word, two words, or hyphenated.
+func isWakePhrase(_ text: String) -> Bool {
+    let words = text.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+    return words == ["handsfree", "start"] || words == ["hands", "free", "start"]
+}
+private func matchesWakePhrase(_ transcription: SFTranscription) -> Bool {
+    if isWakePhrase(transcription.formattedString) { return true }
+    // A new phrase after earlier conversation is eligible only if the recognizer
+    // reports a real gap. Partial results without usable timing fail closed.
+    let segments = transcription.segments
+    guard segments.count >= 2 else { return false }
+    for count in 1...min(3, segments.count - 1) {
+        let index = segments.count - count
+        let previous = segments[index - 1]
+        guard segments[index].timestamp - (previous.timestamp + previous.duration) >= 0.7 else { continue }
+        if isWakePhrase(segments[index...].map(\.substring).joined(separator: " ")) { return true }
+    }
+    return false
+}
+private let wakeListener = WakeListener()
+
+@_cdecl("hf_voice_listener") public func voiceListener(_ enabled: Bool, _ eligible: @escaping @convention(c) () -> Int32, _ epoch: @escaping @convention(c) () -> UInt64, _ detected: @escaping @convention(c) (UInt64, UInt64) -> Void) -> Bool {
+    main {
+        wakeListener.enabled = enabled
+        if !enabled {
+            wakeListener.handoffRevision &+= 1
+            voiceTarget = nil
+            wakeListener.timer?.invalidate(); wakeListener.timer = nil
+            wakeListener.stop()
+            return true
+        }
+        guard wakeListener.timer == nil else { return true }
+        let timer = Timer(timeInterval: 0.35, repeats: true) { _ in wakeListener.tick(eligible, epoch, detected) }
+        wakeListener.timer = timer
+        RunLoop.main.add(timer, forMode: .common)
+        return true
+    }
+}
+
+@_cdecl("hf_voice_permission") public func voicePermission(_ prompt: Bool) -> Int32 {
+    main {
+        guard SFSpeechRecognizer(locale: Locale(identifier: "en-US"))?.supportsOnDeviceRecognition == true else { return 4 }
+        switch SFSpeechRecognizer.authorizationStatus() {
+        case .authorized: return 1
+        case .notDetermined:
+            if prompt { SFSpeechRecognizer.requestAuthorization { _ in } }
+            return 2
+        default: return 3
+        }
+    }
+}
+
+@_cdecl("hf_voice_armed") public func voiceArmed() -> Bool { main { wakeListener.identity != nil && wakeListener.forwarder?.receivedAudio == true } }
+@_cdecl("hf_voice_reason") public func voiceReason() -> Int32 { main { wakeListener.reason } }
+@_cdecl("hf_voice_diagnostic") public func voiceDiagnostic(_ buffer: UnsafeMutablePointer<UInt8>?, _ capacity: Int32) -> Int32 {
+    main {
+        jsonOutput(["recognizer_results": wakeListener.recognitionResults, "phrase_matches": wakeListener.phraseMatches,
+                    "rejected_matches": wakeListener.rejectedMatches, "handoff_requests": wakeListener.handedOff], buffer, capacity)
+    }
+}
+@_cdecl("hf_voice_retiring") public func voiceRetiring() -> Bool { main { wakeListener.capture != nil && wakeListener.identity == nil } }
+private func retireWakeForRecording(clearReceipt: Bool) -> Bool {
+    let ready = DispatchSemaphore(value: 0)
+    let outcome = WakeRetirementResult()
+    main {
+        wakeListener.handoffRevision &+= 1
+        if clearReceipt { voiceTarget = nil }
+        wakeListener.stop { stopped in outcome.set(stopped); ready.signal() }
+    }
+    // The Rust control FIFO can wait briefly; AppKit must never wait for itself.
+    if !Thread.isMainThread { _ = ready.wait(timeout: .now() + 2) }
+    return outcome.stopped
+}
+private final class WakeRetirementResult {
+    private let lock = NSLock()
+    private var result = false
+    func set(_ stopped: Bool) { lock.withLock { result = stopped } }
+    var stopped: Bool { lock.withLock { result } }
+}
+@_cdecl("hf_voice_suspend") public func voiceSuspend() -> Bool { retireWakeForRecording(clearReceipt: true) }
+
+private var voiceTarget: (ticket: UInt64, field: AXUIElement)?
+private var voiceDeliveryGeneration: UInt64?
 @_cdecl("hf_shortcut_ticket") public func receiptTicket() -> UInt64 { main { currentShortcutTicket } }
 private func shortcutAllowed() -> Bool {
     let app = NSWorkspace.shared.frontmostApplication
@@ -315,7 +598,10 @@ private func jsonOutput<T: Encodable>(_ value: T, _ buffer: UnsafeMutablePointer
         return jsonOutput(Snapshot(paused: workflow.paused, excluded_bundle_ids: workflow.excluded.sorted(), login: LoginSnapshot(status: loginStatus(), error: nil)), buffer, capacity)
     }
 }
-@_cdecl("hf_paused") public func configurePaused(_ paused: Bool) { main { workflow.paused = paused } }
+@_cdecl("hf_paused") public func configurePaused(_ paused: Bool) { main {
+    workflow.paused = paused
+    if paused { wakeListener.handoffRevision &+= 1; voiceTarget = nil; wakeListener.stop() }
+} }
 @_cdecl("hf_is_paused") public func isPaused() -> Bool { main { workflow.paused } }
 @_cdecl("hf_excluded") public func configureExcluded(_ json: UnsafePointer<CChar>) {
     let ids = (try? JSONDecoder().decode([String].self, from: Data(String(cString: json).utf8))) ?? []
@@ -841,6 +1127,7 @@ class PillView: NSView {
         callback = cb
         if activationObserver == nil {
             activationObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { _ in
+                wakeListener.handoffRevision &+= 1; wakeListener.stop(); voiceTarget = nil
                 interruptHoldFocus()
                 if deliverySession?.compatibility == true { deliverySession?.interrupted = true }
             }
@@ -1034,6 +1321,7 @@ private func clearTarget() {
     if let observer = focusObserver { CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes) }
     focusObserver = nil
     target = nil; targetWindow = nil; targetPID = 0; targetFailure = .originalFocusUnavailable
+    voiceDeliveryGeneration = nil
 }
 private func focusedWindow(_ pid: pid_t) -> AXUIElement? {
     guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier, AXIsProcessTrusted(),
@@ -1085,7 +1373,9 @@ private func validateTarget() -> PasteResult {
 }
 
 private func validateDelivery() -> PasteResult {
+    if voiceDeliveryGeneration != nil && IsSecureEventInputEnabled() { return .secureField }
     let strict = validateTarget()
+    if voiceDeliveryGeneration != nil && IsSecureEventInputEnabled() { return .secureField }
     guard let session = deliverySession, session.compatibility,
           strict == .originalFocusUnavailable || strict == .currentFocusUnavailable else { return strict }
     let eligible = resolveCompatibility(session: session, failure: strict, originalWindow: targetWindow,
@@ -1104,7 +1394,8 @@ private func validateDelivery() -> PasteResult {
     return .sent
 }
 
-@_cdecl("hf_record") public func record(_ generation: UInt64, _ epoch: UInt64, _ practice: Bool, _ receipt: UInt64, _ microphoneUID: UnsafePointer<CChar>?, _ limit: UInt32, _ elapsed: @escaping @convention(c) (UInt64, UInt64) -> Double, _ allowed: @escaping @convention(c) (UInt64) -> Bool, _ sink: @escaping @convention(c) (UInt64, UInt64, UnsafePointer<Float>?, Int32) -> Void) -> Bool {
+@_cdecl("hf_record") public func record(_ generation: UInt64, _ epoch: UInt64, _ practice: Bool, _ receipt: UInt64, _ microphoneUID: UnsafePointer<CChar>?, _ limit: UInt32, _ elapsed: @escaping @convention(c) (UInt64, UInt64) -> Double, _ allowed: @escaping @convention(c) (UInt64) -> Bool, _ sink: @escaping @convention(c) (UInt64, UInt64, UnsafePointer<Float>?, Int32) -> Void, _ voice: Bool) -> Bool {
+    guard allowed(epoch), retireWakeForRecording(clearReceipt: false) else { return false }
     let uid = microphoneUID.map { String(cString: $0) }
     return main {
         guard allowed(epoch) else { return false }
@@ -1113,6 +1404,8 @@ private func validateDelivery() -> PasteResult {
         let foreground = NSWorkspace.shared.frontmostApplication
         let initial = ShortcutTarget(pid: foreground?.processIdentifier ?? 0, bundle: foreground?.bundleIdentifier)
         let acceptedTarget = shortcutTargets.removeValue(forKey: receipt)
+        let voiceField = voice && voiceTarget?.ticket == receipt ? voiceTarget?.field : nil
+        if voice { voiceTarget = nil; guard voiceField != nil, !IsSecureEventInputEnabled() else { return false } }
         func admissionAllowed() -> Bool {
             let live = NSWorkspace.shared.frontmostApplication
             let identity = ShortcutTarget(pid: live?.processIdentifier ?? 0, bundle: live?.bundleIdentifier)
@@ -1122,12 +1415,17 @@ private func validateDelivery() -> PasteResult {
                 received: acceptedTarget, live: identity, ownPID: ProcessInfo.processInfo.processIdentifier)
         }
         guard admissionAllowed() else { return false }
+        guard wakeListener.capture == nil else { return false }
         clearTarget()
-        deliverySession = DeliverySession(generation: generation, epoch: epoch, compatibility: compatibilityEnabled)
+        deliverySession = DeliverySession(generation: generation, epoch: epoch, compatibility: compatibilityEnabled && !voice)
+        if voice { voiceDeliveryGeneration = generation }
         focusDiagnostics = [:]
         targetPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
         if compatibilityEnabled { targetWindow = focusedWindow(targetPID) }
         target = focused(targetPID, stage: "start")
+        if voice {
+            guard let voiceField, let target, CFEqual(voiceField, target), fieldStatus(target) == .sent else { clearTarget(); return false }
+        }
         deliverySession?.originalFocusMissing = safelyMissingFocus["start"] == true
         if targetPID == 0 { targetFailure = .noApplication }
         else if targetPID == ProcessInfo.processInfo.processIdentifier { targetFailure = .ownApplication }
@@ -1385,6 +1683,7 @@ func publishCopy(_ value: String, board: NSPasteboard, allowed: () -> Bool) -> I
 }
 @_cdecl("hf_cleanup") public func cleanup() {
     main {
+        wakeListener.timer?.invalidate(); wakeListener.timer = nil; wakeListener.stop(); voiceTarget = nil
         restoreClipboard?(); restoreClipboard = nil
         // Quit may originate on AppKit. Revoke immediately, never wait for an
         // in-flight OS call on main; the exact-owner retirement clears recorder.

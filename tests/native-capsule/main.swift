@@ -167,6 +167,30 @@ precondition(routed(.keyDown, gesture: &capsuleHold, repeatEvent: true) == nil)
 precondition(routed(.keyUp, gesture: &capsuleHold) == nil)
 print("Production hold event routing: own tray/menu and cue-wait retained; external clicks, repeats, release and focus watch passed without UI")
 
+do {
+    let gate = WakeAudioGate()
+    for phrase in ["HandsFree start", "Hands-free start.", "HANDS FREE START!"] {
+        precondition(isWakePhrase(phrase))
+    }
+    for phrase in ["Hey Free", "HandsFree", "HandsFree restart", "HandsFree start now", "say HandsFree start", "HandsFree 2 start"] {
+        precondition(!isWakePhrase(phrase))
+    }
+    var probe = [UInt8](repeating: 0, count: 512)
+    let probeLength = probe.withUnsafeMutableBufferPointer { voiceDiagnostic($0.baseAddress, Int32($0.count)) }
+    precondition(probeLength > 0 && probeLength < probe.count)
+    let values = try! JSONDecoder().decode([String: UInt32].self, from: Data(probe.prefix(Int(probeLength))))
+    precondition(values == ["recognizer_results": 0, "phrase_matches": 0, "rejected_matches": 0, "handoff_requests": 0])
+    var forwarded = 0
+    precondition(!gate.receivedAudio)
+    gate.forward { forwarded += 1 }
+    precondition(gate.receivedAudio)
+    gate.close()
+    gate.forward { forwarded += 1 }
+    gate.close()
+    precondition(forwarded == 1 && !gate.receivedAudio)
+    print("Wake audio gate revokes forwarding before native retirement")
+}
+
 for cancel in [false, true] {
     var hold = HoldGesture()
     precondition(hold.key(down: true, valid: true) == 1)
