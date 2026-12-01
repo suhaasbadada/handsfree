@@ -68,7 +68,7 @@ document.querySelector('#app')!.innerHTML = `
     <div class="setting-row volume-row"><h3><label for="sound-volume">Volume</label></h3><div class="sound-controls"><input id="sound-volume" type="range" min="0" max="100" step="1" value="50" aria-describedby="volume-percent"><output id="volume-percent" for="sound-volume">50%</output></div><button id="preview-sound" class="icon-action" aria-label="Preview sound" title="Preview sound" disabled>${icon('play')}</button></div>
     <div id="microphone-choice-row" class="setting-row" hidden><div><h3><label for="microphone-choice">Microphone</label></h3><p id="microphone-choice-help" class="sr-only">Next recording. Unavailable selections never fall back silently.</p></div><div class="microphone-controls"><select id="microphone-choice" aria-describedby="microphone-choice-help" disabled><option value="">System default</option></select><button id="microphone-refresh" class="icon-action" aria-label="Refresh microphones" title="Refresh microphones" disabled>${icon('update')}</button></div></div>
     <div class="setting-row recording-mode-row"><div><h3 id="recording-mode-title">Recording mode</h3><p id="recording-mode-help" class="sr-only" hidden>Hold the shortcut; release to finish. Other keys or focus changes cancel.</p></div><fieldset id="recording-mode" aria-labelledby="recording-mode-title" aria-describedby="recording-mode-help" disabled><label><input type="radio" name="recording-mode" value="toggle" checked><span>Toggle</span></label><label><input type="radio" name="recording-mode" value="push_to_talk"><span>Push to Talk</span></label></fieldset></div>
-    <div id="voice-activation-row" class="setting-row" hidden><div><h3>Voice activation</h3><p id="voice-help">Listens on-device through the system microphone. Say “Hey Free” to start. Pause, then say “Send it” to finish and paste, not send.</p><p id="voice-state" role="status"></p></div><label class="switch"><input id="voice-activation" type="checkbox" role="switch" aria-label="Voice activation" aria-describedby="voice-help voice-state"><span aria-hidden="true"></span></label></div>
+    <div id="voice-activation-row" class="setting-row" hidden><div><h3>Voice activation</h3><p id="voice-help">Listens on-device through the system microphone while enabled. Say “HandsFree start” to begin. Pause, then say “Send it” to finish and paste, not send.</p><p id="voice-state" role="status"></p></div><label class="switch"><input id="voice-activation" type="checkbox" role="switch" aria-label="Voice activation" aria-describedby="voice-help voice-state"><span aria-hidden="true"></span></label></div>
       <div class="setting-row"><div><h3 id="appearance-title">Appearance</h3></div><fieldset id="appearance-choice" aria-labelledby="appearance-title" disabled><label title="Light"><input type="radio" name="appearance" value="light"><span>${icon('light')}<span class="sr-only">Light</span></span></label><label title="Dark"><input type="radio" name="appearance" value="dark"><span>${icon('dark')}<span class="sr-only">Dark</span></span></label><label title="System"><input type="radio" name="appearance" value="system" checked><span>${icon('system')}<span class="sr-only">System</span></span></label></fieldset></div>
   </section>
     <section id="workflow" class="card" aria-labelledby="workflow-title" hidden><h2 id="workflow-title">General</h2>
@@ -548,7 +548,7 @@ function renderMode() {
   voice.disabled = modeChoices.disabled;
   if (!modePending) voice.checked = current?.voice_activation ?? false;
   const voiceHints: Record<string, string> = {
-    listening: 'Listening for Hey Free.', waiting: 'Ready to listen when a supported app is active and shortcuts are not paused.',
+    listening: 'Listening for HandsFree start.', waiting: 'Ready to listen when a supported app is active and shortcuts are not paused.',
     unavailable: 'On-device English recognition is unavailable.',
     permission: 'Speech Recognition permission is required.',
     denied: 'Allow Speech Recognition in macOS Privacy & Security.',
@@ -556,7 +556,7 @@ function renderMode() {
     retiring: 'Microphone listener is still shutting down.',
     input_error: 'Could not start the wake listener on the system microphone.',
     recognition_error: 'On-device recognition stopped. Retrying locally.',
-    field_required: 'Focus a supported text field in another app, then say Hey Free.',
+    field_required: 'Focus a supported text field in another app, then say HandsFree start.',
   };
   const hint = voiceHints[current?.voice_state ?? 'off'] ?? '';
   if (el('voice-state').textContent !== hint) el('voice-state').textContent = hint;

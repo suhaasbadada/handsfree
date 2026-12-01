@@ -1,8 +1,8 @@
-# “Hey Free” voice activation
+# “HandsFree start” voice activation
 
 The Mac implementation is off by default. Enable **Settings → Dictation →
 Voice activation**, grant Speech Recognition access, and select **System default**
-for the microphone. Focus a supported text field in another app, say **Hey Free**,
+for the microphone. Focus a supported text field in another app, say **HandsFree start**,
 and wait for the recording capsule to show that capture is ready. Dictate, pause,
 then say **Send it** by itself. It finishes transcription and pastes into the
 original field; it never clicks Send or presses Enter. With Voice activation
@@ -12,7 +12,8 @@ finish control if the spoken command is missed.
 
 The app requires Apple's on-device English speech recognizer for the wake phrase
 and never falls back to server recognition. Pause shortcuts also pauses the idle
-listener. The wake phrase is not part of the recording, and no wake audio or
+listener. Turning off Voice activation or quitting HandsFree also stops background
+listening. The wake phrase is not part of the recording, and no wake audio or
 transcript is written to disk. Voice-started dictation requires a verifiable field:
 it never uses Compatibility paste or leaves a fallback copy on the clipboard.
 

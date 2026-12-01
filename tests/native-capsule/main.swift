@@ -169,6 +169,12 @@ print("Production hold event routing: own tray/menu and cue-wait retained; exter
 
 do {
     let gate = WakeAudioGate()
+    for phrase in ["HandsFree start", "Hands-free start.", "HANDS FREE START!"] {
+        precondition(isWakePhrase(phrase))
+    }
+    for phrase in ["Hey Free", "HandsFree", "HandsFree restart", "HandsFree start now", "say HandsFree start", "HandsFree 2 start"] {
+        precondition(!isWakePhrase(phrase))
+    }
     var probe = [UInt8](repeating: 0, count: 512)
     let probeLength = probe.withUnsafeMutableBufferPointer { voiceDiagnostic($0.baseAddress, Int32($0.count)) }
     precondition(probeLength > 0 && probeLength < probe.count)

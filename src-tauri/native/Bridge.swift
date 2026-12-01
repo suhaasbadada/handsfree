@@ -360,7 +360,7 @@ private final class WakeListener {
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.requiresOnDeviceRecognition = true
         request.shouldReportPartialResults = true
-        request.contextualStrings = ["Hey Free"]
+        request.contextualStrings = ["HandsFree start"]
         request.taskHint = .confirmation
         guard let device = try? Microphones.resolve(nil),
               let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false)
@@ -443,18 +443,22 @@ private final class WakeListener {
         capture.start(factory: factory)
     }
 }
+// Apple may transcribe the product name as one word, two words, or hyphenated.
+func isWakePhrase(_ text: String) -> Bool {
+    let words = text.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+    return words == ["handsfree", "start"] || words == ["hands", "free", "start"]
+}
 private func matchesWakePhrase(_ transcription: SFTranscription) -> Bool {
-    func words(_ text: String) -> [Substring] { text.lowercased().split(whereSeparator: { !$0.isLetter }) }
-    if words(transcription.formattedString) == ["hey", "free"] { return true }
+    if isWakePhrase(transcription.formattedString) { return true }
     // A new phrase after earlier conversation is eligible only if the recognizer
     // reports a real gap. Partial results without usable timing fail closed.
     let segments = transcription.segments
     guard segments.count >= 2 else { return false }
-    for count in 1...min(2, segments.count - 1) {
+    for count in 1...min(3, segments.count - 1) {
         let index = segments.count - count
         let previous = segments[index - 1]
         guard segments[index].timestamp - (previous.timestamp + previous.duration) >= 0.7 else { continue }
-        if words(segments[index...].map(\.substring).joined(separator: " ")) == ["hey", "free"] { return true }
+        if isWakePhrase(segments[index...].map(\.substring).joined(separator: " ")) { return true }
     }
     return false
 }
