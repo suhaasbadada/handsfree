@@ -307,6 +307,11 @@ private final class WakeListener {
     var device: AudioDeviceID?
     var reason: Int32 = 0
     var pcmDeadline: TimeInterval = 0
+    // Counters live only for this process and contain no speech or target data.
+    var recognitionResults: UInt32 = 0
+    var phraseMatches: UInt32 = 0
+    var rejectedMatches: UInt32 = 0
+    var handedOff: UInt32 = 0
 
     @discardableResult func stop() -> Bool {
         identity = nil; owner = nil; candidate = nil
@@ -387,17 +392,24 @@ private final class WakeListener {
             let receivedEpoch = epoch()
             let match = result.map { matchesWakePhrase($0.bestTranscription) } == true
             let terminal = error != nil || result?.isFinal == true
+            let hasResult = result != nil
+            let errorCode = error.map { ($0 as NSError).code }
             DispatchQueue.main.async {
                 guard let self, self.identity == session else { return }
-                guard match, error == nil else {
+                if hasResult { self.recognitionResults &+= 1 }
+                if match { self.phraseMatches &+= 1 }
+                guard match, errorCode == nil else {
                     self.candidate = nil
-                    if terminal { self.stop(); self.reason = error == nil ? 0 : 3; self.retryAfter = ProcessInfo.processInfo.systemUptime + 1 }
+                    if terminal {
+                        if let errorCode { self.log.info("Local recognizer ended with code \(errorCode, privacy: .public)") }
+                        self.stop(); self.reason = errorCode == nil ? 0 : 3; self.retryAfter = ProcessInfo.processInfo.systemUptime + 1
+                    }
                     return
                 }
                 guard self.candidate == nil else { return }
                 guard receivedEpoch == epoch(), eligibility() == 1, !IsSecureEventInputEnabled(),
                       let field = focused(live.pid, stage: "wake"), fieldStatus(field) == .sent,
-                      receivedEpoch == epoch(), self.identity == session else { self.reason = 4; return }
+                      receivedEpoch == epoch(), self.identity == session else { self.rejectedMatches &+= 1; self.reason = 4; return }
                 let candidate = UUID()
                 self.candidate = candidate
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
@@ -407,14 +419,15 @@ private final class WakeListener {
                           SFSpeechRecognizer.authorizationStatus() == .authorized,
                           (try? Microphones.resolve(nil)) == device,
                           app?.processIdentifier == live.pid, app?.bundleIdentifier == live.bundle,
-                          workflow.external(bundle: live.bundle, own: live.pid == getpid()) else { self.stop(); return }
+                          workflow.external(bundle: live.bundle, own: live.pid == getpid()) else { self.rejectedMatches &+= 1; self.stop(); return }
                     self.pendingUntil = ProcessInfo.processInfo.systemUptime + 2
-                    guard self.stop() else { return }
+                    guard self.stop() else { self.rejectedMatches &+= 1; return }
                     guard let current = focused(live.pid, stage: "wake"), CFEqual(current, field), fieldStatus(current) == .sent,
                           receivedEpoch == epoch(), eligibility() == 1, !IsSecureEventInputEnabled(),
-                          NSWorkspace.shared.frontmostApplication?.processIdentifier == live.pid else { return }
+                          NSWorkspace.shared.frontmostApplication?.processIdentifier == live.pid else { self.rejectedMatches &+= 1; return }
                     freezeShortcutTarget()
                     voiceTarget = (shortcutTicket, field)
+                    self.handedOff &+= 1
                     detected(shortcutTicket, receivedEpoch)
                 }
             }
@@ -473,6 +486,12 @@ private let wakeListener = WakeListener()
 
 @_cdecl("hf_voice_armed") public func voiceArmed() -> Bool { main { wakeListener.identity != nil && wakeListener.forwarder?.receivedAudio == true } }
 @_cdecl("hf_voice_reason") public func voiceReason() -> Int32 { main { wakeListener.reason } }
+@_cdecl("hf_voice_diagnostic") public func voiceDiagnostic(_ buffer: UnsafeMutablePointer<UInt8>?, _ capacity: Int32) -> Int32 {
+    main {
+        jsonOutput(["recognizer_results": wakeListener.recognitionResults, "phrase_matches": wakeListener.phraseMatches,
+                    "rejected_matches": wakeListener.rejectedMatches, "handoff_requests": wakeListener.handedOff], buffer, capacity)
+    }
+}
 @_cdecl("hf_voice_retiring") public func voiceRetiring() -> Bool { main { wakeListener.capture != nil && wakeListener.identity == nil } }
 @_cdecl("hf_voice_suspend") public func voiceSuspend() -> Bool { main { voiceTarget = nil; return wakeListener.stop() } }
 

@@ -169,6 +169,11 @@ print("Production hold event routing: own tray/menu and cue-wait retained; exter
 
 do {
     let gate = WakeAudioGate()
+    var probe = [UInt8](repeating: 0, count: 512)
+    let probeLength = probe.withUnsafeMutableBufferPointer { voiceDiagnostic($0.baseAddress, Int32($0.count)) }
+    precondition(probeLength > 0 && probeLength < probe.count)
+    let values = try! JSONDecoder().decode([String: UInt32].self, from: Data(probe.prefix(Int(probeLength))))
+    precondition(values == ["recognizer_results": 0, "phrase_matches": 0, "rejected_matches": 0, "handoff_requests": 0])
     var forwarded = 0
     precondition(!gate.receivedAudio)
     gate.forward { forwarded += 1 }
