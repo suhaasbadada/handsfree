@@ -411,6 +411,12 @@ final class CaptureStartup {
         return wasStarted && healthy && result
     }
     func level() -> Float { pipeline?.level() ?? -60 }
+    // Owner queue, after stop: distinguish verified hardware retirement from
+    // stop()'s stricter successful-recording result (which needs a started tap).
+    func certifyRetirement() -> Bool {
+        guard revoked, !starting, !started, !tapAttempted, drained, cleanupHealthy else { return false }
+        return (try? operations.running()) == false
+    }
     var inputFormat: AVAudioFormat? { negotiatedFormat }
     var convertedFormat: AVAudioFormat? { pipeline?.convertedFormat }
 }
@@ -633,6 +639,7 @@ final class AudioCapture {
         preparation.revoke()
         return startup.stop()
     }
+    func certifyRetirement() -> Bool { startup.certifyRetirement() }
     func level() -> Float { startup.level() }
     var isRecording: Bool { startup.started }
 }

@@ -174,6 +174,22 @@ for rate in [16000.0, 24000.0, 44100.0, 48000.0, 96000.0] {
   }
 }
 
+// Wake can be revoked between engine creation and startup when the user
+// changes foreground apps. It must not wedge in the retiring state.
+do {
+    let format = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1)!
+    var running = false
+    let startup = CaptureStartup(operations: .init(observe: { _ in {} }, validate: {},
+        format: { format }, outputFormat: { format }, install: { _, _ in },
+        prepare: {}, start: { preconditionFailure("revoked capture must not start") },
+        stop: {}, remove: {}, running: { running })) { _, _ in }
+    precondition(!startup.certifyRetirement())
+    precondition(!startup.stop(), "a never-started attempt is not a successful recording")
+    precondition(startup.certifyRetirement(), "a never-started idle engine can still be retired")
+    running = true
+    precondition(!startup.certifyRetirement(), "a running engine must block handoff")
+}
+
 for failure in ["none", "zero", "format-exception", "output-exception", "uid", "install", "prepare", "start", "format-race", "format-prepare", "format-start", "output-install", "output-prepare", "output-start", "output-zero", "route-install", "route-prepare", "route-start", "route-running", "format-running", "cancel", "cancel-start", "stop", "remove"] {
     var events = [String]()
     var changed: (() -> Void)?

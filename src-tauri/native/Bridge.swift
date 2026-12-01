@@ -46,7 +46,11 @@ func productionAudioFactory(session: AudioSession, generation: UInt64, epoch: UI
         }
         let input = AudioSession.Operations(prepare: { try capture.prepareSession(allowed: authorized) }, enable: { try capture.enable() },
             close: { capture.closeAcceptance() }, drain: { capture.closeAndDrain() },
-            play: { _, _ in }, stopCue: {}, stop: { let healthy = capture.stop(); trace?.count(healthy ? "cleanupPassed" : "cleanupFailed") },
+            play: { _, _ in }, stopCue: {}, stop: {
+                let healthy = capture.stop()
+                trace?.count(healthy ? "cleanupPassed" : "cleanupFailed")
+                if generation == 0 && capture.certifyRetirement() { trace?.count("wakeRetirementCertified") }
+            },
             level: { capture.level() }, outputRate: { 0 }, cancel: { capture.revoke() }, formats: { capture.formatMetadata() },
             validatePrepared: { try capture.validatePrepared() }, prepareDrainCertificate: { try certificate(true) },
             prepareValidationCertificate: { try certificate(false) })
@@ -319,7 +323,9 @@ private final class WakeListener {
         if let capture, let trace {
             capture.stop()
             let facts = trace.snapshot()
-            if (!trace.created || facts["cleanupPassed"] == 1), trace.engine == nil {
+            // A revoked preparation can stop cleanly without ever having
+            // started, so successful dictation cleanup is not the wake gate.
+            if (!trace.created || facts["wakeRetirementCertified"] == 1), trace.engine == nil {
                 self.capture = nil; self.trace = nil
             }
         }

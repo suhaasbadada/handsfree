@@ -46,6 +46,11 @@ evidence, but publication cannot. CI, hardware smoke, installed dictation and OT
 remain separate gates. See RELEASING for the conservative instance guard and its
 older-binary concurrent-launch limitation.
 
+Wake listening uses the same input owner, but its retirement does not require a
+successful recording. A revoked preparation can release the microphone slot only
+after its producer is closed, cleanup succeeds, the engine reports stopped, and
+the previous engine is released. This does not change release-smoke requirements.
+
 The top-right product-status dialog is an observation/recovery surface, not a new
 native lifecycle. Opening it uses the existing modal Practice-context revocation;
 closing can re-establish eligibility but never starts capture. Permission/download/
