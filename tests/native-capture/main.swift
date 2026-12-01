@@ -637,6 +637,20 @@ for cancel in [false, true] {
     next.wait("enable"); n.cancel(); n.stop()
     precondition(h.count("retired") == 1 && h.count("end") == 1 && h.count("enable") == 1)
 }
+do {
+    let harness = SessionHarness()
+    let release = DispatchSemaphore(value: 0)
+    let finished = DispatchSemaphore(value: 0)
+    harness.boundary = { if $0 == "prepare" { release.wait() } }
+    let session = harness.session(sounds: false)
+    session.start(factory: harness.operations)
+    harness.wait("prepare")
+    session.cancelWhenRetired(on: .global()) { finished.signal() }
+    precondition(finished.wait(timeout: .now()) == .timedOut)
+    release.signal()
+    precondition(finished.wait(timeout: .now() + 3) == .success)
+    precondition(harness.count("retired") == 1 && harness.count("enable") == 0)
+}
 print("Release/epoch failure facts, responsive main during blocked teardown and FIFO retirement admission passed without hardware")
 
 // Exercise the same concrete partial-resource owner used by Bridge. Model the

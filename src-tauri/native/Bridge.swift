@@ -287,7 +287,11 @@ final class WakeAudioGate {
     private let lock = NSLock()
     private var open = true
     private var forwarded = false
-    func forward(_ append: () -> Void) { lock.withLock { if open { append(); forwarded = true } } }
+    func forward(_ append: () -> Void) {
+        guard isOpen else { return }
+        append()
+        lock.withLock { if open { forwarded = true } }
+    }
     func close() { lock.withLock { open = false } }
     var isOpen: Bool { lock.withLock { open } }
     var receivedAudio: Bool { lock.withLock { open && forwarded } }
@@ -311,33 +315,54 @@ private final class WakeListener {
     var device: AudioDeviceID?
     var reason: Int32 = 0
     var pcmDeadline: TimeInterval = 0
+    private var retiring = false
+    private var retirementFailed = false
+    private var retirementWaiters: [(Bool) -> Void] = []
+    var handoffRevision: UInt64 = 0
     // Counters live only for this process and contain no speech or target data.
     var recognitionResults: UInt32 = 0
     var phraseMatches: UInt32 = 0
     var rejectedMatches: UInt32 = 0
     var handedOff: UInt32 = 0
 
-    @discardableResult func stop() -> Bool {
+    func stop(completion: ((Bool) -> Void)? = nil) {
         identity = nil; owner = nil; candidate = nil
         forwarder?.close(); forwarder = nil
-        if let capture, let trace {
-            capture.stop()
+        if retirementFailed { completion?(false); return }
+        if retiring {
+            if let completion {
+                if retirementWaiters.count < 8 { retirementWaiters.append(completion) }
+                else { completion(false) }
+            }
+            return
+        }
+        guard let capture, let trace else { completion?(true); return }
+        if let completion { retirementWaiters.append(completion) }
+        retiring = true
+        capture.cancelWhenRetired(on: .main) { [weak self] in
+            guard let self, self.capture === capture else { return }
             let facts = trace.snapshot()
             // A revoked preparation can stop cleanly without ever having
             // started, so successful dictation cleanup is not the wake gate.
             if (!trace.created || facts["wakeRetirementCertified"] == 1), trace.engine == nil {
                 self.capture = nil; self.trace = nil
             }
+            self.request?.endAudio(); self.task?.cancel()
+            self.request = nil; self.task = nil; self.recognizer = nil
+            self.device = nil
+            let waiters = self.retirementWaiters
+            self.retirementWaiters.removeAll()
+            let stopped = self.capture == nil
+            // A failed certificate is sticky. Never replace an uncertified engine.
+            self.retiring = false
+            self.retirementFailed = !stopped
+            for waiter in waiters { waiter(stopped) }
         }
-        request?.endAudio(); task?.cancel()
-        request = nil; task = nil; recognizer = nil
-        if capture == nil { device = nil }
-        return capture == nil
     }
 
     func tick(_ eligibility: @escaping @convention(c) () -> Int32, _ epoch: @escaping @convention(c) () -> UInt64, _ detected: @escaping @convention(c) (UInt64, UInt64) -> Void) {
         guard enabled else {
-            if stop() { timer?.invalidate(); timer = nil }
+            timer?.invalidate(); timer = nil; stop()
             return
         }
         let allowed = eligibility()
@@ -427,14 +452,20 @@ private final class WakeListener {
                           app?.processIdentifier == live.pid, app?.bundleIdentifier == live.bundle,
                           workflow.external(bundle: live.bundle, own: live.pid == getpid()) else { self.rejectedMatches &+= 1; self.stop(); return }
                     self.pendingUntil = ProcessInfo.processInfo.systemUptime + 2
-                    guard self.stop() else { self.rejectedMatches &+= 1; return }
-                    guard let current = focused(live.pid, stage: "wake"), CFEqual(current, field), fieldStatus(current) == .sent,
-                          receivedEpoch == epoch(), eligibility() == 1, !IsSecureEventInputEnabled(),
-                          NSWorkspace.shared.frontmostApplication?.processIdentifier == live.pid else { self.rejectedMatches &+= 1; return }
-                    freezeShortcutTarget()
-                    voiceTarget = (shortcutTicket, field)
-                    self.handedOff &+= 1
-                    detected(shortcutTicket, receivedEpoch)
+                    let revision = self.handoffRevision
+                    self.stop { stopped in
+                        guard stopped, self.handoffRevision == revision, self.enabled, recorder == nil, !audioBusy,
+                              SFSpeechRecognizer.authorizationStatus() == .authorized,
+                              (try? Microphones.resolve(nil)) == device,
+                              workflow.external(bundle: live.bundle, own: live.pid == getpid()) else { self.rejectedMatches &+= 1; return }
+                        guard let current = focused(live.pid, stage: "wake"), CFEqual(current, field), fieldStatus(current) == .sent,
+                              self.handoffRevision == revision, receivedEpoch == epoch(), eligibility() == 1, !IsSecureEventInputEnabled(),
+                              NSWorkspace.shared.frontmostApplication?.processIdentifier == live.pid else { self.rejectedMatches &+= 1; return }
+                        freezeShortcutTarget()
+                        voiceTarget = (shortcutTicket, field)
+                        self.handedOff &+= 1
+                        detected(shortcutTicket, receivedEpoch)
+                    }
                 }
             }
         }
@@ -468,9 +499,10 @@ private let wakeListener = WakeListener()
     main {
         wakeListener.enabled = enabled
         if !enabled {
+            wakeListener.handoffRevision &+= 1
             voiceTarget = nil
-            guard wakeListener.stop() else { return false }
             wakeListener.timer?.invalidate(); wakeListener.timer = nil
+            wakeListener.stop()
             return true
         }
         guard wakeListener.timer == nil else { return true }
@@ -503,7 +535,25 @@ private let wakeListener = WakeListener()
     }
 }
 @_cdecl("hf_voice_retiring") public func voiceRetiring() -> Bool { main { wakeListener.capture != nil && wakeListener.identity == nil } }
-@_cdecl("hf_voice_suspend") public func voiceSuspend() -> Bool { main { voiceTarget = nil; return wakeListener.stop() } }
+private func retireWakeForRecording(clearReceipt: Bool) -> Bool {
+    let ready = DispatchSemaphore(value: 0)
+    let outcome = WakeRetirementResult()
+    main {
+        wakeListener.handoffRevision &+= 1
+        if clearReceipt { voiceTarget = nil }
+        wakeListener.stop { stopped in outcome.set(stopped); ready.signal() }
+    }
+    // The Rust control FIFO can wait briefly; AppKit must never wait for itself.
+    if !Thread.isMainThread { _ = ready.wait(timeout: .now() + 2) }
+    return outcome.stopped
+}
+private final class WakeRetirementResult {
+    private let lock = NSLock()
+    private var result = false
+    func set(_ stopped: Bool) { lock.withLock { result = stopped } }
+    var stopped: Bool { lock.withLock { result } }
+}
+@_cdecl("hf_voice_suspend") public func voiceSuspend() -> Bool { retireWakeForRecording(clearReceipt: true) }
 
 private var voiceTarget: (ticket: UInt64, field: AXUIElement)?
 private var voiceDeliveryGeneration: UInt64?
@@ -548,7 +598,10 @@ private func jsonOutput<T: Encodable>(_ value: T, _ buffer: UnsafeMutablePointer
         return jsonOutput(Snapshot(paused: workflow.paused, excluded_bundle_ids: workflow.excluded.sorted(), login: LoginSnapshot(status: loginStatus(), error: nil)), buffer, capacity)
     }
 }
-@_cdecl("hf_paused") public func configurePaused(_ paused: Bool) { main { workflow.paused = paused; if paused { wakeListener.stop() } } }
+@_cdecl("hf_paused") public func configurePaused(_ paused: Bool) { main {
+    workflow.paused = paused
+    if paused { wakeListener.handoffRevision &+= 1; voiceTarget = nil; wakeListener.stop() }
+} }
 @_cdecl("hf_is_paused") public func isPaused() -> Bool { main { workflow.paused } }
 @_cdecl("hf_excluded") public func configureExcluded(_ json: UnsafePointer<CChar>) {
     let ids = (try? JSONDecoder().decode([String].self, from: Data(String(cString: json).utf8))) ?? []
@@ -1074,7 +1127,7 @@ class PillView: NSView {
         callback = cb
         if activationObserver == nil {
             activationObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { _ in
-                wakeListener.stop(); voiceTarget = nil
+                wakeListener.handoffRevision &+= 1; wakeListener.stop(); voiceTarget = nil
                 interruptHoldFocus()
                 if deliverySession?.compatibility == true { deliverySession?.interrupted = true }
             }
@@ -1342,6 +1395,7 @@ private func validateDelivery() -> PasteResult {
 }
 
 @_cdecl("hf_record") public func record(_ generation: UInt64, _ epoch: UInt64, _ practice: Bool, _ receipt: UInt64, _ microphoneUID: UnsafePointer<CChar>?, _ limit: UInt32, _ elapsed: @escaping @convention(c) (UInt64, UInt64) -> Double, _ allowed: @escaping @convention(c) (UInt64) -> Bool, _ sink: @escaping @convention(c) (UInt64, UInt64, UnsafePointer<Float>?, Int32) -> Void, _ voice: Bool) -> Bool {
+    guard allowed(epoch), retireWakeForRecording(clearReceipt: false) else { return false }
     let uid = microphoneUID.map { String(cString: $0) }
     return main {
         guard allowed(epoch) else { return false }
@@ -1361,7 +1415,7 @@ private func validateDelivery() -> PasteResult {
                 received: acceptedTarget, live: identity, ownPID: ProcessInfo.processInfo.processIdentifier)
         }
         guard admissionAllowed() else { return false }
-        guard wakeListener.stop() else { return false }
+        guard wakeListener.capture == nil else { return false }
         clearTarget()
         deliverySession = DeliverySession(generation: generation, epoch: epoch, compatibility: compatibilityEnabled && !voice)
         if voice { voiceDeliveryGeneration = generation }

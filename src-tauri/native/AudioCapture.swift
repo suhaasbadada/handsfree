@@ -1179,6 +1179,12 @@ final class AudioSession {
         queue.sync { if !finishing { teardown("stopped") } }
         retirement.wait()
     }
+    // Register before requesting teardown; the caller never joins the hardware
+    // queue. Native audio operations may themselves need the main run loop.
+    func cancelWhenRetired(on callbackQueue: DispatchQueue, completion: @escaping @Sendable () -> Void) {
+        retirement.notify(queue: callbackQueue, execute: completion)
+        cancel()
+    }
     func level() -> Float {
         lock.lock()
         let ready = observation.audioReady
